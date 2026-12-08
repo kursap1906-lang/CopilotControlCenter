@@ -357,6 +357,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('Tokeny Copilot SDK w czasie'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsWidgets);
       expect(
         find.text('Zapisany koszt OpenRouter według modelu'),
         findsOneWidget,

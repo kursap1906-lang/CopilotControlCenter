@@ -90,8 +90,14 @@ Pusty etap oczekuje na zadania, a akceptacja wymaga ukończenia wszystkich jego
 tasków. Nagłówki węzłów umożliwiają zaznaczenie wielu tasków i utworzenie
 komentarza; komentarze i Starty można edytować i kolorować. Przeciąganie
 nagłówka komentarza przesuwa również całkowicie objęte nim węzły. Przed
-dodaniem etapu lub taska należy zapisać niezapisane zmiany grafu.
-Source zawsze zachowuje co najmniej jeden nieusuwalny Start. Odczyt starszego
+dodaniem lub edycją etapu lub taska niezapisane zmiany grafu zapisują się
+automatycznie; błąd zapisu zatrzymuje operację bez utraty zmian.
+Source zawsze zachowuje co najmniej jeden etap ze Startem. Pozostałe etapy
+można usunąć razem ze Startem i niewykonanymi węzłami po potwierdzeniu.
+Historia wykonań, etapy napraw błędów i zależności innych zadań są chronione.
+Etap bez umieszczonego Startu można usunąć z menu Canvasu.
+Identyfikatory nowych etapów i tasków nadaje serwer; powtarzalne nazwy są dozwolone.
+Odczyt starszego
 lub pustego grafu trwale odtwarza `Start Etap 1`; edycja nazwy etapu zmienia
 również nazwę Startu. Zakładka Dokumenty jest ukryta tylko w Source —
 zwykłe projekty zachowują do niej dostęp.
@@ -108,6 +114,8 @@ skonfiguruj go wyłącznie w chronionym środowisku serwera, nigdy w kodzie,
 przeglądarce ani repozytorium. Bez niego saldo jest oznaczone jako niedostępne.
 Dashboard udostępnia 16 wykresów: trendy tokenów, cache i kosztów, zestawienia
 botów, modeli, agentów i tasków, statusy, błędy, czasy wykonań i limity GitHub.
+Wskaźniki zestawień są okrągłe, z dokładną wartością i podpisem; limity mają
+skalę 0–100%, pozostałe zestawienia skalę względem największej znanej wartości.
 Zakres to 7, 30 lub 90 dni albo cała historia; agregacje obejmują cały zakres,
 nie tylko bieżącą stronę. Daty wykresów są w UTC, brakujące pomiary pozostają
 niedostępne, a dokładne wartości trendów można rozwinąć w tabelach.

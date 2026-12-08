@@ -254,9 +254,9 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
     );
   }
 
-  Future<void> _saveGraph() async {
+  Future<bool> _saveGraph() async {
     final version = _version;
-    if (version == null || _saving) return;
+    if (version == null || _saving) return false;
     setState(() {
       _saving = true;
       _error = null;
@@ -298,78 +298,91 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
           ],
         },
       );
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         _version = response['version'] as String? ?? version;
         _dirty = false;
       });
       widget.onChanged();
       await _load();
+      return _error == null;
     } on Exception catch (error) {
       if (mounted) setState(() => _error = error.toString());
+      return false;
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
+  Future<bool> _prepareChange() async {
+    if (_loading || _saving) return false;
+    return !_dirty || await _saveGraph();
+  }
+
   Future<void> _addTask() async {
-    final available = _stages
-        .where((stage) => stage.hasStart && stage.status != 'APPROVED')
-        .toList();
-    if (available.isEmpty) {
-      setState(
-        () => _error = 'Najpierw dodaj węzeł Start niezatwierdzonego etapu.',
-      );
-      return;
-    }
-    final selectedStage = available.length == 1
-        ? available.single.id
-        : await showDialog<String>(
-            context: context,
-            builder: (context) => SimpleDialog(
-              title: const Text('Wybierz etap taska'),
-              children: [
-                for (final stage in available)
-                  SimpleDialogOption(
-                    onPressed: () => Navigator.pop(context, stage.id),
-                    child: Text('${stage.number}. ${stage.title}'),
-                  ),
-              ],
-            ),
-          );
-    if (selectedStage == null || !mounted) return;
-    final draft = await showWorkspaceTaskEditor(
-      context,
-      assignees: [
-        for (final member in widget.team.members)
-          (id: member.botId, name: member.name),
-      ],
-      allowUnassigned: true,
-      availableTasks: const [],
-    );
-    if (draft == null || !mounted) return;
+    if (!await _prepareChange() || !mounted) return;
+    _editing = true;
     try {
-      await widget.api.request(
-        '/workspace/teams/${widget.team.id}/tasks',
-        method: 'POST',
-        data: {
-          'title': draft.title,
-          'description': draft.description,
-          'botId': draft.assigneeId.isEmpty ? null : draft.assigneeId,
-          'priority': draft.priority,
-          'milestoneId': selectedStage,
-          'estimatedMinutes': draft.estimatedMinutes,
-          'acceptanceCriteria': draft.acceptanceCriteria,
-          'fileScopes': draft.fileScopes,
-          'inputs': draft.inputs,
-          'outputs': draft.outputs,
-          'dependencyIds': const [],
-        },
+      final available = _stages
+          .where((stage) => stage.hasStart && stage.status != 'APPROVED')
+          .toList();
+      if (available.isEmpty) {
+        setState(
+          () => _error = 'Najpierw dodaj węzeł Start niezatwierdzonego etapu.',
+        );
+        return;
+      }
+      final selectedStage = available.length == 1
+          ? available.single.id
+          : await showDialog<String>(
+              context: context,
+              builder: (context) => SimpleDialog(
+                title: const Text('Wybierz etap taska'),
+                children: [
+                  for (final stage in available)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.pop(context, stage.id),
+                      child: Text('${stage.number}. ${stage.title}'),
+                    ),
+                ],
+              ),
+            );
+      if (selectedStage == null || !mounted) return;
+      final draft = await showWorkspaceTaskEditor(
+        context,
+        assignees: [
+          for (final member in widget.team.members)
+            (id: member.botId, name: member.name),
+        ],
+        allowUnassigned: true,
+        availableTasks: const [],
       );
-      widget.onChanged();
-      await _load();
-    } on Exception catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (draft == null || !mounted) return;
+      try {
+        await widget.api.request(
+          '/workspace/teams/${widget.team.id}/tasks',
+          method: 'POST',
+          data: {
+            'title': draft.title,
+            'description': draft.description,
+            'botId': draft.assigneeId.isEmpty ? null : draft.assigneeId,
+            'priority': draft.priority,
+            'milestoneId': selectedStage,
+            'estimatedMinutes': draft.estimatedMinutes,
+            'acceptanceCriteria': draft.acceptanceCriteria,
+            'fileScopes': draft.fileScopes,
+            'inputs': draft.inputs,
+            'outputs': draft.outputs,
+            'dependencyIds': const [],
+          },
+        );
+        widget.onChanged();
+        await _load();
+      } on Exception catch (error) {
+        if (mounted) setState(() => _error = error.toString());
+      }
+    } finally {
+      _editing = false;
     }
   }
 
@@ -446,16 +459,8 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
         Offset.zero & overlay.size,
       ),
       items: [
-        PopupMenuItem(
-          value: 'task',
-          enabled: !_dirty,
-          child: const Text('Dodaj nowy węzeł'),
-        ),
-        PopupMenuItem(
-          value: 'stage',
-          enabled: !_dirty,
-          child: const Text('Dodaj nowy etap'),
-        ),
+        PopupMenuItem(value: 'task', child: const Text('Dodaj nowy węzeł')),
+        PopupMenuItem(value: 'stage', child: const Text('Dodaj nowy etap')),
         PopupMenuItem(
           value: 'comment',
           enabled: _selectedNodes.isNotEmpty,
@@ -464,8 +469,17 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
         for (final stage in _stages.where((item) => !item.hasStart))
           PopupMenuItem(
             value: 'start:${stage.id}',
-            enabled: !_dirty,
             child: Text('Start ${stage.title}'),
+          ),
+        for (final stage in _stages.where((item) => !item.hasStart))
+          PopupMenuItem(
+            value: 'delete-stage:${stage.id}',
+            enabled:
+                _stages.length > 1 &&
+                _tasks.any(
+                  (task) => task.isStart && task.milestoneId != stage.id,
+                ),
+            child: Text('Usuń etap ${stage.title}'),
           ),
       ],
     );
@@ -475,11 +489,17 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
     if (action != null && action.startsWith('start:') && mounted) {
       await _addStart(action.substring(6), localPosition);
     }
+    if (action != null && action.startsWith('delete-stage:') && mounted) {
+      await _deleteStage(
+        _stages.firstWhere((stage) => stage.id == action.substring(13)),
+      );
+    }
   }
 
   Future<void> _editStage([_GraphStage? stage]) async {
+    if (!await _prepareChange() || !mounted) return;
     final version = _roadmapVersion;
-    if (version == null || _dirty || _saving) return;
+    if (version == null) return;
     final title = TextEditingController(text: stage?.title ?? '');
     final description = TextEditingController(text: stage?.description ?? '');
     final number = TextEditingController(text: stage?.number.toString() ?? '');
@@ -617,6 +637,7 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
   }
 
   Future<void> _addStart(String stageId, Offset position) async {
+    if (!await _prepareChange() || !mounted) return;
     final version = _roadmapVersion;
     if (version == null) return;
     try {
@@ -635,6 +656,50 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
       await _load();
     } on Exception catch (error) {
       if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
+  Future<void> _deleteStage(_GraphStage stage) async {
+    if (!await _prepareChange() || !mounted) return;
+    _editing = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Usuń etap ze Startem?'),
+        content: Text(
+          'Etap „${stage.title}”, jego Start i niewykonane węzły zostaną usunięte. '
+          'Historia wykonanych zadań jest chroniona. Tej operacji nie można cofnąć.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Anuluj'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Usuń etap'),
+          ),
+        ],
+      ),
+    ).whenComplete(() => _editing = false);
+    if (confirmed != true || !mounted) return;
+    setState(() => _saving = true);
+    try {
+      await widget.api.request(
+        '/workspace/teams/${widget.team.id}/source-stages/${stage.id}',
+        method: 'DELETE',
+        data: {
+          'version': _roadmapVersion,
+          'graphVersion': _version,
+          'confirmed': true,
+        },
+      );
+      widget.onChanged();
+      await _load();
+    } on Exception catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -905,6 +970,8 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
   }
 
   Future<void> _editTask(WorkspaceTask task) async {
+    if (!await _prepareChange() || !mounted) return;
+    _editing = true;
     final draft = await showWorkspaceTaskEditor(
       context,
       assignees: [
@@ -927,7 +994,7 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
         dependencyIds: const <String>[],
       ),
       availableTasks: const [],
-    );
+    ).whenComplete(() => _editing = false);
     if (draft == null || !mounted) return;
     try {
       await widget.api.request(
@@ -954,6 +1021,7 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
 
   Future<void> _deleteTask(WorkspaceTask task) async {
     if (task.isStart) return;
+    if (!await _prepareChange() || !mounted) return;
     final hasChildren = _connections.any(
       (connection) => connection.sourceTaskId == task.id,
     );
@@ -1043,180 +1111,181 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
       graphWidth = math.max(graphWidth, comment.x + comment.width + 160);
       graphHeight = math.max(graphHeight, comment.y + comment.height + 160);
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            const Text(
-              'Graf zadań · Blueprint',
-              style: TextStyle(fontWeight: FontWeight.w700),
-            ),
-            FilledButton.tonalIcon(
-              onPressed: _loading || _saving || _dirty || startCount < 1
-                  ? null
-                  : _addTask,
-              icon: const Icon(Icons.add),
-              label: const Text('Dodaj task'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _loading || _saving || _dirty
-                  ? null
-                  : () => _editStage(),
-              icon: const Icon(Icons.playlist_add),
-              label: const Text('Dodaj nowy etap'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _saving || _selectedNodes.isEmpty
-                  ? null
-                  : () => _editComment(),
-              icon: const Icon(Icons.comment_outlined),
-              label: Text('Komentarz (${_selectedNodes.length})'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _loading || _saving || _dirty ? null : _load,
-              icon: const Icon(Icons.refresh),
-              label: const Text('Odśwież'),
-            ),
-            FilledButton.icon(
-              onPressed: !_dirty || _saving ? null : _saveGraph,
-              icon: _saving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.save_outlined),
-              label: Text(_dirty ? 'Zapisz graf' : 'Zapisano'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        const Text(
-          'Kliknij nagłówki, aby zaznaczyć wiele węzłów i dodać komentarz. Przeciągaj nagłówki; port wyjściowy połącz z wejściowym.',
-        ),
-        if (startCount == 0)
-          const Padding(
-            padding: EdgeInsets.only(top: 8),
-            child: Text(
-              'Graf wymaga węzła Start. Dodaj go z menu Canvasu przed dodaniem tasków.',
-            ),
+    return AbsorbPointer(
+      absorbing: _saving,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text(
+                'Graf zadań · Blueprint',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: _loading || _saving || startCount < 1
+                    ? null
+                    : _addTask,
+                icon: const Icon(Icons.add),
+                label: const Text('Dodaj task'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _loading || _saving ? null : () => _editStage(),
+                icon: const Icon(Icons.playlist_add),
+                label: const Text('Dodaj nowy etap'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _saving || _selectedNodes.isEmpty
+                    ? null
+                    : () => _editComment(),
+                icon: const Icon(Icons.comment_outlined),
+                label: Text('Komentarz (${_selectedNodes.length})'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _loading || _saving || _dirty ? null : _load,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Odśwież'),
+              ),
+              FilledButton.icon(
+                onPressed: !_dirty || _saving ? null : _saveGraph,
+                icon: _saving
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.save_outlined),
+                label: Text(_dirty ? 'Zapisz graf' : 'Zapisano'),
+              ),
+            ],
           ),
-        if (_error != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(
-              _error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
+          const SizedBox(height: 8),
+          const Text(
+            'Kliknij nagłówki, aby zaznaczyć wiele węzłów i dodać komentarz. Przeciągaj nagłówki; port wyjściowy połącz z wejściowym. Przed dodaniem lub edycją węzła zmiany grafu zapisują się automatycznie.',
           ),
-        const SizedBox(height: 12),
-        if (_loading)
-          const Center(child: CircularProgressIndicator())
-        else if (_tasks.isEmpty)
-          const Center(child: Text('Graf nie zawiera węzła Start.'))
-        else
-          SizedBox(
-            height: 560,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: MouseRegion(
-                onEnter: (_) => _setCanvasHover(true),
-                onExit: (_) => _setCanvasHover(false),
-                child: ColoredBox(
-                  color: const Color(0xFF17191E),
-                  child: InteractiveViewer(
-                    transformationController: _transform,
-                    constrained: false,
-                    minScale: 0.3,
-                    maxScale: 1.5,
-                    boundaryMargin: const EdgeInsets.all(240),
-                    child: SizedBox(
-                      width: graphWidth,
-                      height: graphHeight,
-                      child: Stack(
-                        children: [
-                          Positioned.fill(
-                            child: Listener(
-                              behavior: HitTestBehavior.opaque,
-                              onPointerDown: _onCanvasPointerDown,
-                              onPointerMove: _onCanvasPointerMove,
-                              onPointerUp: (event) {
-                                if (event.pointer == _contextPointer) {
-                                  _cancelContextMenu();
-                                }
-                              },
-                              onPointerCancel: (event) {
-                                if (event.pointer == _contextPointer) {
-                                  _cancelContextMenu();
-                                }
-                              },
-                              child: GestureDetector(
+          if (startCount == 0)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                'Graf wymaga węzła Start. Dodaj go z menu Canvasu przed dodaniem tasków.',
+              ),
+            ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          const SizedBox(height: 12),
+          if (_loading)
+            const Center(child: CircularProgressIndicator())
+          else if (_tasks.isEmpty)
+            const Center(child: Text('Graf nie zawiera węzła Start.'))
+          else
+            SizedBox(
+              height: 560,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: MouseRegion(
+                  onEnter: (_) => _setCanvasHover(true),
+                  onExit: (_) => _setCanvasHover(false),
+                  child: ColoredBox(
+                    color: const Color(0xFF17191E),
+                    child: InteractiveViewer(
+                      transformationController: _transform,
+                      constrained: false,
+                      minScale: 0.3,
+                      maxScale: 1.5,
+                      boundaryMargin: const EdgeInsets.all(240),
+                      child: SizedBox(
+                        width: graphWidth,
+                        height: graphHeight,
+                        child: Stack(
+                          children: [
+                            Positioned.fill(
+                              child: Listener(
                                 behavior: HitTestBehavior.opaque,
-                                onSecondaryTapDown: (details) =>
-                                    _showCanvasMenu(
-                                      details.globalPosition,
-                                      details.localPosition,
-                                    ),
-                                child: const CustomPaint(
-                                  painter: _BlueprintGridPainter(),
+                                onPointerDown: _onCanvasPointerDown,
+                                onPointerMove: _onCanvasPointerMove,
+                                onPointerUp: (event) {
+                                  if (event.pointer == _contextPointer) {
+                                    _cancelContextMenu();
+                                  }
+                                },
+                                onPointerCancel: (event) {
+                                  if (event.pointer == _contextPointer) {
+                                    _cancelContextMenu();
+                                  }
+                                },
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onSecondaryTapDown: (details) =>
+                                      _showCanvasMenu(
+                                        details.globalPosition,
+                                        details.localPosition,
+                                      ),
+                                  child: const CustomPaint(
+                                    painter: _BlueprintGridPainter(),
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                          for (final comment in _comments)
-                            _buildComment(comment),
-                          Positioned.fill(
-                            child: IgnorePointer(
-                              child: CustomPaint(
-                                painter: _GraphConnectionsPainter(
-                                  connections: _connections,
-                                  portOffset: _portOffset,
+                            for (final comment in _comments)
+                              _buildComment(comment),
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: CustomPaint(
+                                  painter: _GraphConnectionsPainter(
+                                    connections: _connections,
+                                    portOffset: _portOffset,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                          for (final task in _tasks) _buildNode(task),
-                        ],
+                            for (final task in _tasks) _buildNode(task),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
             ),
-          ),
-        if (_connections.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            title: Text('Połączenia (${_connections.length})'),
-            children: [
-              for (final connection in _connections)
-                ListTile(
-                  dense: true,
-                  title: Text(
-                    '${_taskName(connection.sourceTaskId)} · ${connection.sourcePort}  →  ${_taskName(connection.targetTaskId)} · ${connection.targetPort}',
+          if (_connections.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              title: Text('Połączenia (${_connections.length})'),
+              children: [
+                for (final connection in _connections)
+                  ListTile(
+                    dense: true,
+                    title: Text(
+                      '${_taskName(connection.sourceTaskId)} · ${connection.sourcePort}  →  ${_taskName(connection.targetTaskId)} · ${connection.targetPort}',
+                    ),
+                    trailing: IconButton(
+                      tooltip: 'Usuń połączenie',
+                      onPressed: _saving
+                          ? null
+                          : () {
+                              setState(() {
+                                _connections.remove(connection);
+                                _dirty = true;
+                              });
+                            },
+                      icon: const Icon(Icons.link_off),
+                    ),
                   ),
-                  trailing: IconButton(
-                    tooltip: 'Usuń połączenie',
-                    onPressed: _saving
-                        ? null
-                        : () {
-                            setState(() {
-                              _connections.remove(connection);
-                              _dirty = true;
-                            });
-                          },
-                    icon: const Icon(Icons.link_off),
-                  ),
-                ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ],
-      ],
+      ),
     );
   }
 
@@ -1309,28 +1378,39 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           tooltip: 'Edytuj etap',
-                          onPressed: _dirty || _saving
-                              ? null
-                              : () => _editStage(stage),
+                          onPressed: _saving ? null : () => _editStage(stage),
                           icon: const Icon(Icons.edit_outlined, size: 18),
+                          color: colors.onSurface,
+                        ),
+                      if (task.isStart && stage != null)
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
+                          tooltip: 'Usuń etap ze Startem',
+                          onPressed:
+                              _saving ||
+                                  _stages.length <= 1 ||
+                                  !_tasks.any(
+                                    (node) =>
+                                        node.isStart &&
+                                        node.milestoneId != stage.id,
+                                  )
+                              ? null
+                              : () => _deleteStage(stage),
+                          icon: const Icon(Icons.delete_outline, size: 18),
                           color: colors.onSurface,
                         ),
                       if (!task.isStart && task.status == 'TODO') ...[
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           tooltip: 'Edytuj task',
-                          onPressed: _dirty || _saving
-                              ? null
-                              : () => _editTask(task),
+                          onPressed: _saving ? null : () => _editTask(task),
                           icon: const Icon(Icons.edit_outlined, size: 18),
                           color: colors.onSurface,
                         ),
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           tooltip: 'Usuń task',
-                          onPressed: _dirty || _saving
-                              ? null
-                              : () => _deleteTask(task),
+                          onPressed: _saving ? null : () => _deleteTask(task),
                           icon: const Icon(Icons.delete_outline, size: 18),
                           color: colors.onSurface,
                         ),

@@ -311,7 +311,13 @@ class _ProjectApi extends ApiClient {
       final body = Map<String, dynamic>.from(data as Map);
       writes.add((path: path, method: method, body: Map.of(body)));
       final stages = sourceStages[teamId]!;
-      if (path.endsWith('/source-stages')) {
+      if (method == 'DELETE') {
+        final stageId = path.split('/').last;
+        stages.removeWhere((stage) => stage['id'] == stageId);
+        taskGraphs[teamId]!.removeWhere(
+          (task) => (task as Map)['milestoneId'] == stageId,
+        );
+      } else if (path.endsWith('/source-stages')) {
         stages.add({
           'id': 'stage-two',
           'number': stages.length + 1,
@@ -1322,6 +1328,24 @@ void main() {
     expect(stages.last['title'], 'Etap UI');
     expect(stages.last['color'], '#5C9BFF');
     expect(find.text('Start Etap UI · 1'), findsOneWidget);
+    await tester.tap(find.byTooltip('Usuń etap ze Startem').last);
+    await tester.pumpAndSettle();
+    expect(api.sourceStages['source-team']!.length, 2);
+    await _tap(tester, 'Usuń etap');
+    expect(api.sourceStages['source-team']!.length, 1);
+    expect(find.text('Start Etap UI · 1'), findsNothing);
+    expect(
+      tester
+          .widget<IconButton>(
+            find.byWidgetPredicate(
+              (widget) =>
+                  widget is IconButton &&
+                  widget.tooltip == 'Usuń etap ze Startem',
+            ),
+          )
+          .onPressed,
+      isNull,
+    );
   });
 
   testWidgets('Source canvas saves a colored comment around selected nodes', (
@@ -1439,9 +1463,11 @@ void main() {
     expect(find.text('Zmieniony obszar'), findsOneWidget);
     await tester.tap(find.byTooltip('Usuń komentarz'));
     await tester.pumpAndSettle();
-    await _tap(tester, 'Zapisz graf');
+    await _tap(tester, 'Dodaj task');
     expect(api.writes.last.body['comments'], isEmpty);
     expect(find.text('Zmieniony obszar'), findsNothing);
+    expect(find.text('Wejścia'), findsOneWidget);
+    await _tap(tester, 'Anuluj');
   });
 
   testWidgets('Source Blueprint connects named ports and saves the graph', (

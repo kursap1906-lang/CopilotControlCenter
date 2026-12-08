@@ -2470,6 +2470,73 @@ export function registerTeamExecution(
     });
     return { ok: true };
   });
+  app.delete("/api/workspace/teams/:id/source-stages/:stageId", async (request) => {
+    const team = await owned(request, true);
+    const { stageId } = parseRequest(z.object({
+      id: z.string().cuid(), stageId: z.string().regex(/^[a-z][a-z0-9-]{0,49}$/),
+    }).strict(), request.params);
+    const input = parseRequest(z.object({
+      version: z.iso.datetime(), graphVersion: z.iso.datetime(), confirmed: z.literal(true),
+    }).strict(), request.body);
+    return prisma.$transaction(async tx => {
+      const current = await sourceStageTeam(tx, team, input.version);
+      const roadmap = roadmapSchema.parse(current.roadmap);
+      const stages = sourceGraphStages(roadmap);
+      const stage = stages.find(item => item.id === stageId);
+      if (!stage) throw new ApiError(404, "SOURCE_STAGE_NOT_FOUND", "Nie znaleziono etapu Source.");
+      const starts = await tx.projectTask.findMany({
+        where: { teamId: team.id, isStart: true }, select: { milestoneId: true },
+      });
+      if (stages.length <= 1 || !starts.some(start => start.milestoneId !== stageId &&
+          stages.some(other => other.id === start.milestoneId))) {
+        throw new ApiError(409, "SOURCE_LAST_STAGE_PROTECTED", "Musi pozostać co najmniej jeden etap z węzłem Start.");
+      }
+      const tasks = await tx.projectTask.findMany({
+        where: { teamId: team.id, userId: team.userId, milestoneId: stageId },
+        include: { runs: { select: { id: true }, take: 1 } },
+      });
+      const taskIds = tasks.map(task => task.id);
+      const latest = await tx.projectTask.aggregate({
+        where: { teamId: team.id, userId: team.userId, milestoneId: { in: stages.map(item => item.id) } },
+        _max: { updatedAt: true },
+      });
+      if (new Date(Math.max(current.updatedAt.getTime(), latest._max.updatedAt?.getTime() ?? 0)).toISOString() !== input.graphVersion) {
+        throw new ApiError(409, "TASK_GRAPH_CHANGED", "Graf zmienił się. Odśwież go przed usunięciem etapu.");
+      }
+      const executions = await tx.teamExecution.findMany({
+        where: { teamId: team.id }, select: { data: true },
+      });
+      if (stage.status === "APPROVED" ||
+          tasks.some(task => (!task.isStart && task.status !== "TODO") || task.githubStageId || task.runs.length) ||
+          executions.some(execution => {
+            const data = executionDataSchema.parse(execution.data);
+            return data.milestoneId === stageId || data.items.some(item => taskIds.includes(item.taskId));
+          }) ||
+          await tx.applicationIncident.count({ where: { projectId: current.projectId!, milestoneId: stageId } })) {
+        throw new ApiError(409, "SOURCE_STAGE_HISTORY_PROTECTED", "Nie można usunąć rozpoczętego etapu, jego historii ani etapu naprawy zgłoszonego błędu.");
+      }
+      if (await tx.taskDependency.count({
+        where: { dependsOnTaskId: { in: taskIds }, taskId: { notIn: taskIds } },
+      })) {
+        throw new ApiError(409, "SOURCE_STAGE_HAS_DEPENDENTS", "Inne etapy lub zadania zależą od tych węzłów. Najpierw zmień ich połączenia.");
+      }
+      await tx.taskDependency.deleteMany({ where: { taskId: { in: taskIds } } });
+      await tx.projectTask.deleteMany({ where: { id: { in: taskIds } } });
+      const updated = await tx.team.update({ where: { id: team.id }, data: {
+        roadmap: roadmapSchema.parse(roadmap.filter(step => step.id !== stageId).map(step => ({
+          ...step, dependsOn: step.dependsOn.filter(id => id !== stageId),
+        }))),
+        updatedAt: new Date(Math.max(Date.now(), current.updatedAt.getTime() + 1)),
+      } });
+      await tx.auditEvent.create({ data: {
+        userId: team.userId, action: "SOURCE_STAGE_DELETED", targetType: "Team", targetId: team.id,
+        details: { stage, deletedTasks: tasks.map(({ runs: _runs, ...task }) => ({
+          ...task, createdAt: task.createdAt.toISOString(), updatedAt: task.updatedAt.toISOString(),
+        })) },
+      } });
+      return { ok: true, version: updated.updatedAt.toISOString() };
+    });
+  });
   app.post("/api/workspace/teams/:id/source-stages/:stageId/start", async (request, reply) => {
     const team = await owned(request, true);
     const { stageId } = parseRequest(z.object({

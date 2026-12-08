@@ -749,16 +749,21 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
     });
     let previousTaskId: string | null = null;
     let startTaskId: string | null = null;
+    const sourceStage = sourceWorkspace
+      ? sourceGraphStages(roadmapSchema.parse((await tx.team.findUniqueOrThrow({
+          where: { id: teamId }, select: { roadmap: true },
+        })).roadmap))[0]!
+      : null;
     if (sourceWorkspace) {
       const start = await tx.projectTask.create({
         data: {
           userId: project.userId,
           projectId: project.id,
           teamId,
-          title: 'Start',
+          title: `Start ${sourceStage!.title}`,
           description: 'Stały węzeł początkowy grafu zadań projektu Source.',
           status: 'COMPLETED',
-          milestoneId: sourceTaskGraphMilestoneId,
+          milestoneId: sourceStage!.id,
           isStart: true,
           inputs: [],
           outputs: ['Start'],
@@ -781,7 +786,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
           title: spec.title,
           description: spec.description,
           priority: 'URGENT',
-          milestoneId: sourceWorkspace ? sourceTaskGraphMilestoneId : spec.milestoneId,
+          milestoneId: sourceStage ? sourceStage.id : spec.milestoneId,
           estimatedMinutes: spec.estimatedMinutes,
           acceptanceCriteria: spec.acceptanceCriteria,
         },
@@ -2302,7 +2307,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
       });
       if (sourceProject) await assertTeamNotCoordinated(tx, id);
       let roadmap = roadmapSchema.parse(team.roadmap);
-      if (sourceProject && !roadmap.some((step) => step.id === sourceTaskGraphMilestoneId)) {
+      if (sourceProject && !sourceGraphStages(roadmap).length) {
         roadmap = ensureSourceTaskGraph(roadmap);
         await tx.team.update({ where: { id }, data: { roadmap } });
       }
@@ -2310,7 +2315,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
         throw new ApiError(409, 'TASK_MILESTONE_INVALID', 'Wybierz niezatwierdzony etap Road Map tego zespołu.');
       }
       const milestoneId = sourceProject
-        ? input.milestoneId ?? sourceTaskGraphMilestoneId
+        ? input.milestoneId ?? sourceGraphStages(roadmap)[0]!.id
         : input.milestoneId ?? 'initial-plan';
       if (sourceProject && !sourceGraphStages(roadmap).some(stage => stage.id === milestoneId && stage.status !== 'APPROVED')) {
         throw new ApiError(409, 'TASK_MILESTONE_INVALID', 'Wybierz niezatwierdzony etap Source.');
@@ -2338,6 +2343,9 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
           userId, projectId, taskId: created.id, dependencyIds: resolvedDependencyIds,
         });
       }
+      if (sourceProject) await tx.team.update({ where: { id }, data: {
+        updatedAt: new Date(Math.max(Date.now(), team.updatedAt.getTime() + 1)),
+      } });
       await tx.auditEvent.create({
         data: { userId, action: 'TASK_CREATED', targetType: 'ProjectTask', targetId: created.id },
       });

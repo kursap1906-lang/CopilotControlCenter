@@ -270,11 +270,9 @@ export function ensureSourceTaskGraph(
   roadmap: z.infer<typeof roadmapSchema>,
 ) {
   const required = ensureRequiredProjectRoadmap(roadmap);
-  const existing = required.find((step) => step.id === sourceTaskGraphMilestoneId);
-  return roadmapSchema.parse([
-    ...required.filter((step) => step.id !== sourceTaskGraphMilestoneId),
-    existing ?? sourceTaskGraphMilestone,
-  ]);
+  return sourceGraphStages(required).length
+    ? required
+    : roadmapSchema.parse([...required, sourceTaskGraphMilestone]);
 }
 
 export const requiredProjectRoadmap = roadmapSchema.parse([

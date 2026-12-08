@@ -100,11 +100,11 @@ class SourceStatisticsCharts extends StatelessWidget {
         series: const {'costMicros': 'USD'},
         usd: true,
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Tokeny według bota',
         values: _sum([...sdk, ...leader], botName, _tokens),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Tokeny według modelu',
         values: _sum(
           [
@@ -115,12 +115,12 @@ class SourceStatisticsCharts extends StatelessWidget {
           _tokens,
         ),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Zapisany koszt OpenRouter według bota',
         values: _sum(leader, botName, (row) => row['costMicros'] as num?),
         usd: true,
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Zapisany koszt OpenRouter według modelu',
         values: _sum(
           leader,
@@ -129,7 +129,7 @@ class SourceStatisticsCharts extends StatelessWidget {
         ),
         usd: true,
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Koszt OpenRouter przypisany do zadań',
         values: _sum(_rows('leaderTaskUsage'), (row) {
           return _rows('tasks')
@@ -140,7 +140,7 @@ class SourceStatisticsCharts extends StatelessWidget {
         }, (row) => row['costMicros'] as num?),
         usd: true,
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Tokeny według agenta Copilot',
         values: _sum(
           sdk,
@@ -148,7 +148,7 @@ class SourceStatisticsCharts extends StatelessWidget {
           _tokens,
         ),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Statusy zadań — cała roadmapa',
         values: _sum(
           _rows('taskCounts'),
@@ -156,7 +156,7 @@ class SourceStatisticsCharts extends StatelessWidget {
           (row) => row['count'] as num,
         ),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Statusy uruchomień SDK',
         values: _sum(
           metrics,
@@ -164,7 +164,7 @@ class SourceStatisticsCharts extends StatelessWidget {
           (row) => row['count'] as num,
         ),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Uruchomienia SDK według dnia UTC',
         values: _sum(
           metrics,
@@ -172,12 +172,12 @@ class SourceStatisticsCharts extends StatelessWidget {
           (row) => row['count'] as num,
         ),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Średni czas wykonania SDK według bota',
         values: duration,
         suffix: ' s',
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Błędy wykonania SDK według bota',
         values: _sum(
           metrics,
@@ -185,7 +185,7 @@ class SourceStatisticsCharts extends StatelessWidget {
           (row) => row['status'] == 'FAILED' ? row['count'] as num : 0,
         ),
       ),
-      _StatisticsBars(
+      _StatisticsGauges(
         title: 'Pozostały limit kont GitHub',
         values: quota,
         suffix: '%',
@@ -261,8 +261,8 @@ class SourceStatisticsCharts extends StatelessWidget {
   }
 }
 
-class _StatisticsBars extends StatelessWidget {
-  const _StatisticsBars({
+class _StatisticsGauges extends StatelessWidget {
+  const _StatisticsGauges({
     required this.title,
     required this.values,
     this.usd = false,
@@ -279,47 +279,113 @@ class _StatisticsBars extends StatelessWidget {
   Widget build(BuildContext context) {
     final maximum =
         scale ?? values.values.whereType<double>().fold<double>(0, math.max);
+    final entries = values.isEmpty
+        ? const <String, double?>{
+            'Brak zapisanych danych w tym zakresie.': null,
+          }
+        : values;
     return WorkspacePanel(
       title: title,
-      child: values.isEmpty
-          ? const Text('Brak zapisanych danych w tym zakresie.')
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final entry in values.entries)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Tooltip(
-                      message:
-                          '${entry.key}: ${_format(entry.value, usd: usd)}$suffix',
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Text(
-                            '${entry.key}: ${_format(entry.value, usd: usd)}$suffix',
-                          ),
-                          const SizedBox(height: 4),
-                          if (entry.value == null)
-                            const Divider()
-                          else
-                            LinearProgressIndicator(
-                              minHeight: 8,
-                              value: maximum == 0 || entry.value == null
-                                  ? 0
-                                  : (entry.value! / maximum).clamp(0, 1),
-                              semanticsLabel: entry.key,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 16,
+            runSpacing: 20,
+            children: [
+              for (final (index, entry) in entries.entries.indexed)
+                Tooltip(
+                  message:
+                      '${entry.key}: ${_format(entry.value, usd: usd)}$suffix',
+                  child: Semantics(
+                    label:
+                        '${entry.key}: ${_format(entry.value, usd: usd)}$suffix',
+                    child: ExcludeSemantics(
+                      child: SizedBox(
+                        width: 128,
+                        child: Column(
+                          children: [
+                            Container(
+                              width: 108,
+                              height: 108,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color:
+                                        _seriesColors[index %
+                                                _seriesColors.length]
+                                            .withValues(alpha: 0.12),
+                                    blurRadius: 18,
+                                  ),
+                                ],
+                              ),
+                              child: Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  Positioned.fill(
+                                    child: CircularProgressIndicator(
+                                      value: entry.value == null || maximum == 0
+                                          ? 0
+                                          : (entry.value! / maximum).clamp(
+                                              0,
+                                              1,
+                                            ),
+                                      strokeWidth: 10,
+                                      strokeCap: StrokeCap.round,
+                                      backgroundColor: Theme.of(context)
+                                          .colorScheme
+                                          .onSurface
+                                          .withValues(alpha: 0.08),
+                                      color: entry.value == null
+                                          ? Colors.grey
+                                          : _seriesColors[index %
+                                                _seriesColors.length],
+                                    ),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.all(14),
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Text(
+                                        entry.value == null
+                                            ? 'brak danych'
+                                            : '${_format(entry.value, usd: usd)}$suffix',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .titleLarge
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w800,
+                                            ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                        ],
+                            const SizedBox(height: 12),
+                            Text(
+                              entry.key,
+                              textAlign: TextAlign.center,
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                Text(
-                  scale == null
-                      ? 'Skala względem największej znanej wartości.'
-                      : 'Skala: 0–$scale$suffix.',
                 ),
-              ],
-            ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          Text(
+            scale == null
+                ? 'Skala względem największej znanej wartości.'
+                : 'Skala: 0–$scale$suffix.',
+          ),
+        ],
+      ),
     );
   }
 }
@@ -332,7 +398,14 @@ String _format(num? value, {bool usd = false}) {
       : value.toStringAsFixed(2);
 }
 
-const _seriesColors = [Color(0xFF4F7DED), Color(0xFF2E9D72)];
+const _seriesColors = [
+  Color(0xFF4F7DED),
+  Color(0xFF2E9D72),
+  Color(0xFF9B79E8),
+  Color(0xFFE0A444),
+  Color(0xFF35B7C7),
+  Color(0xFFE16A6A),
+];
 
 class _StatisticsTrend extends StatelessWidget {
   const _StatisticsTrend({

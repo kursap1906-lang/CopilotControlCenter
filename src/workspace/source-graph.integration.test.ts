@@ -6,6 +6,7 @@ import { PrismaClient } from '../generated/prisma/client.ts';
 import { copilotCapabilities, type CopilotProvider } from '../github/copilot-provider.ts';
 import { encryptSecret } from '../security/secrets.ts';
 import { registerTeamExecution } from './team-execution.ts';
+import { registerWorkspaceRoutes } from './routes.ts';
 import { executionDataSchema, requiredProjectRoadmap, sourceStageFields, sourceTaskGraphMilestone } from './team-execution-state.ts';
 
 test('Source stages, graph membership and comments persist transactionally', async context => {
@@ -46,12 +47,80 @@ test('Source stages, graph membership and comments persist transactionally', asy
     getTask: async () => { throw new Error('Unexpected remote lookup'); },
   };
   const app = Fastify();
+  registerWorkspaceRoutes(app, {
+    prisma, encryptionKey: () => '', authenticate: async () => user.id,
+    verifyRepository: async () => { throw new Error('Unexpected repository verification'); },
+  });
   registerTeamExecution(app, {
     prisma, fetcher: fetch, encryptionKey: () => '', copilotProvider: provider,
     authenticate: async () => user.id, assertStart: async () => {},
   }, false);
   context.after(async () => { await app.close(); await prisma.$disconnect(); });
   const path = `/api/workspace/teams/${team.id}`;
+  await test('Source custom stages generate IDs and delete only unexecuted stages without restoring an old Start', async () => {
+    const custom = await prisma.team.create({ data: {
+      userId: user.id, projectId: project.id, name: `Custom Source ${user.id}`,
+      roadmap: [...requiredProjectRoadmap, {
+        id: 'custom-source', title: 'Nowy początek', fields: sourceStageFields(1, '#49B879'),
+      }],
+    } });
+    const base = `/api/workspace/teams/${custom.id}`;
+    const getState = async () => (await app.inject({ url: `${base}/roadmap` })).json();
+    const addTask = () => app.inject({
+      method: 'POST', url: `${base}/tasks`, payload: { title: 'Powtarzalna nazwa', botId: null },
+    });
+    let graph = await getState();
+    const first = await addTask();
+    const second = await addTask();
+    assert.equal(first.statusCode, 201, first.body);
+    assert.equal(second.statusCode, 201, second.body);
+    assert.notEqual(first.json().task.id, second.json().task.id);
+    graph = await getState();
+    assert.deepEqual(graph.sourceStages.map((stage: { id: string }) => stage.id), ['custom-source']);
+    const added = await app.inject({
+      method: 'POST', url: `${base}/source-stages`,
+      payload: { version: graph.version, title: 'Nowy początek', description: '', color: '#49B879' },
+    });
+    assert.equal(added.statusCode, 201, added.body);
+    const nextId = added.json().stage.id;
+    assert.notEqual(nextId, 'custom-source');
+    graph = await getState();
+    const remove = (stageId: string) => app.inject({
+      method: 'DELETE', url: `${base}/source-stages/${stageId}`,
+      payload: { version: graph.version, graphVersion: graph.taskGraphVersion, confirmed: true },
+    });
+    assert.equal((await remove('custom-source')).statusCode, 409);
+    const started = await app.inject({
+      method: 'POST', url: `${base}/source-stages/${nextId}/start`,
+      payload: { version: graph.version, position: { x: 400, y: 120 } },
+    });
+    assert.equal(started.statusCode, 201, started.body);
+    graph = await getState();
+    await addTask();
+    assert.equal((await remove('custom-source')).statusCode, 409, 'Reject deletion of a graph changed after confirmation');
+    graph = await getState();
+    const removed = await remove('custom-source');
+    assert.equal(removed.statusCode, 200, removed.body);
+    assert.equal(await prisma.projectTask.count({ where: { teamId: custom.id, milestoneId: 'custom-source' } }), 0);
+    const afterRemoval = await addTask();
+    assert.equal(afterRemoval.statusCode, 201, afterRemoval.body);
+    assert.equal(afterRemoval.json().task.milestoneId, nextId);
+    graph = await getState();
+    assert.equal(graph.sourceStages.length, 1);
+    assert.equal(graph.sourceGraphTasks.filter((row: { isStart: boolean }) => row.isStart).length, 1);
+    assert.equal((await remove(nextId)).statusCode, 409, 'Protect the last stage and Start');
+    const historyStage = await app.inject({
+      method: 'POST', url: `${base}/source-stages`,
+      payload: { version: graph.version, title: 'Historia', description: '', color: '#49B879' },
+    });
+    const historyId = historyStage.json().stage.id;
+    await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: custom.id, milestoneId: historyId,
+      title: 'Wykonane zadanie', status: 'COMPLETED',
+    } });
+    graph = await getState();
+    assert.equal((await remove(historyId)).statusCode, 409, 'Preserve completed work');
+  });
   await test('Source restores a persistent editable Start for legacy and empty graphs', async () => {
     for (const legacy of [true, false]) {
       const empty = await prisma.team.create({ data: {
