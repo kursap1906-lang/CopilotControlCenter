@@ -1,0 +1,32 @@
+{
+  "kinds": {
+    "ANNOUNCEMENT": ["ADVERTISEMENT", "INVESTOR_SEARCH", "TEAM_SEARCH", "BETA_TESTERS", "PUBLISHER_SEARCH", "SHOWCASE"],
+    "OPEN_SOURCE": ["SHOWCASE", "TEAM_SEARCH", "BETA_TESTERS"]
+  },
+  "types": {
+    "ADVERTISEMENT": {
+      "sections": ["roadmap", "stats", "techStack", "documents", "demo", "contact"],
+      "required": []
+    },
+    "INVESTOR_SEARCH": {
+      "sections": ["roadmap", "team", "stats", "techStack", "documents", "demo", "contact"],
+      "required": ["documents", "contact"]
+    },
+    "TEAM_SEARCH": {
+      "sections": ["roadmap", "team", "techStack", "documents", "demo", "contact"],
+      "required": ["contact"]
+    },
+    "BETA_TESTERS": {
+      "sections": ["roadmap", "techStack", "changelog", "demo", "contact"],
+      "required": ["demo", "contact"]
+    },
+    "PUBLISHER_SEARCH": {
+      "sections": ["roadmap", "team", "stats", "techStack", "documents", "demo", "contact"],
+      "required": ["documents", "contact"]
+    },
+    "SHOWCASE": {
+      "sections": ["roadmap", "history", "team", "stats", "changelog", "techStack", "documents", "demo", "contact"],
+      "required": []
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Copilot Control Center release branches every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+Persistent=true
+Unit=ccc-repository-sync.service
+
+[Install]
+WantedBy=timers.target

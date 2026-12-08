@@ -1,0 +1,61 @@
+{
+  "name": "copilot-control-center",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "pretest": "tsx --test src/ai/openrouter.test.ts src/ai/project-context.test.ts src/ai/recovery.test.ts",
+    "test:maintenance": "tsx --test src/workspace/application-control.test.ts && node --test src/workspace/control-sdk/sdk.test.mjs",
+    "test:task-dependencies": "tsx --test src/workspace/task-dependencies.test.ts",
+    "test:maintenance:integration": "tsx --test src/workspace/application-maintenance.integration.test.ts",
+    "test:tokens": "tsx --test src/ai/tokens.test.ts",
+    "test:admin": "tsx --test src/admin/routes.test.ts src/admin/source-routes.test.ts src/admin/act-as.integration.test.ts",
+    "test:tokens:integration": "tsx --test src/ai/tokens.integration.test.ts",
+    "test:costs:integration": "tsx --test src/workspace/costs.integration.test.ts",
+    "test:costs:forecast": "tsx --test src/workspace/cost-forecast.test.ts",
+    "test:costs:earnings": "tsx --test src/workspace/bot-earnings.test.ts",
+    "test:bots": "tsx --test src/workspace/bot-catalog.test.ts src/workspace/bot-metrics.test.ts src/workspace/custom-bots.test.ts src/workspace/bot-document-extraction.test.ts",
+    "test:bots:integration": "tsx --test --test-concurrency=1 src/workspace/custom-bots.integration.test.ts src/workspace/bot-library.integration.test.ts",
+    "test:sdk:integration": "tsx --test sdk-worker/src/workflow.integration.test.ts",
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "test": "tsx --test src/app.test.ts src/http/deployment.test.ts src/http/notification-bridge.test.ts src/ai/tokens.test.ts src/ai/openai.test.ts src/ai/model-router.test.ts src/ai/planning-chat.test.ts src/ai/workspace-assistant.test.ts src/ai/project-brief.test.ts src/ai/project-brief-questions.test.ts src/ai/project-brief-references.test.ts src/ai/project-brief-layout.test.ts src/ai/project-brief-edits.test.ts src/ai/project-brief-document.test.ts src/ai/project-brief-routing.test.ts src/ai/project-brief-profile.test.ts src/ai/project-brief-visuals.test.ts src/ai/project-knowledge.test.ts src/ai/research-retrieval.test.ts src/ai/source-license.test.ts src/ai/team-analysis.test.ts src/github/copilot-provider.test.ts src/projects/project-scanner.test.ts src/security/onlyoffice-jwt.test.ts src/security/passwords.test.ts src/security/secrets.test.ts src/stages/stage-machine.test.ts src/workspace/hierarchy.test.ts src/workspace/nbp-rate.test.ts src/workspace/calendar.test.ts src/workspace/community-messages.test.ts src/workspace/community-projects.test.ts src/workspace/community-social.test.ts src/workspace/notification-adapters.test.ts src/workspace/notification-service.test.ts src/workspace/notifications.test.ts src/workspace/team-execution.test.ts src/workspace/build-verification.test.ts src/workspace/bot-catalog.test.ts src/workspace/bot-metrics.test.ts src/workspace/custom-bots.test.ts src/workspace/bot-document-extraction.test.ts src/workspace/cost-forecast.test.ts src/planning/work-calendar.test.ts",
+    "test:workspace": "tsx --test src/workspace/workspace.integration.test.ts src/workspace/roadmap-migration.integration.test.ts src/workspace/team-execution.integration.test.ts src/ai/budget.integration.test.ts sdk-worker/src/metadata.integration.test.ts && tsx --test --test-concurrency=1 src/ai/planning-chat.integration.test.ts src/workspace/roadmap-clear.integration.test.ts src/workspace/openai-runtime.integration.test.ts src/ai/staged-analysis.integration.test.ts src/ai/tokens.integration.test.ts",
+    "db:generate": "prisma generate",
+    "db:validate": "prisma validate",
+    "db:migrate": "prisma migrate deploy"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/pdfkit": "^0.17.3",
+    "@types/web-push": "^3.6.4",
+    "prisma": "^7.10.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/cors": "^11.1.0",
+    "@fastify/helmet": "^13.0.2",
+    "@fastify/rate-limit": "^10.3.0",
+    "@fastify/static": "^10.1.6",
+    "@pdf-lib/fontkit": "^1.1.1",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "ajv": "^8.17.1",
+    "dotenv": "^16.6.1",
+    "fastify": "^5.6.1",
+    "nodemailer": "^10.3.0",
+    "pdf-lib": "^1.17.1",
+    "pdfkit": "^0.17.2",
+    "pg": "^8.16.3",
+    "sharp": "^0.34.5",
+    "undici": "^7.30.2",
+    "web-push": "^3.6.7",
+    "yaml": "^2.9.1",
+    "zod": "^4.1.12"
+  }
+}

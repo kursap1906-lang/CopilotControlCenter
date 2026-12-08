@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import Fastify from 'fastify';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaClient } from '../generated/prisma/client.ts';
+import { copilotCapabilities, type CopilotProvider } from '../github/copilot-provider.ts';
+import { encryptSecret } from '../security/secrets.ts';
+import { registerTeamExecution } from './team-execution.ts';
+import { executionDataSchema, requiredProjectRoadmap, sourceStageFields, sourceTaskGraphMilestone } from './team-execution-state.ts';
+
+test('Source stages, graph membership and comments persist transactionally', async context => {
+  const databaseUrl = process.env.SOURCE_GRAPH_TEST_DATABASE_URL;
+  if (!databaseUrl) throw new Error('Disposable Source graph test database required.');
+  const url = new URL(databaseUrl);
+  if (url.hostname !== '127.0.0.1' || url.pathname !== '/source_graph_integration' || url.username !== 'source_test') {
+    throw new Error('Refusing to run outside the isolated Source graph test database.');
+  }
+  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+  const user = await prisma.user.create({ data: { displayName: 'Source graph fixture' } });
+  const account = await prisma.gitHubAccount.create({ data: {
+    userId: user.id, githubUserId: `source-test-${user.id}`, login: 'source-fixture',
+    encryptedAccessToken: 'unused-fixture-token', scopes: ['repo'],
+  } });
+  const project = await prisma.project.create({ data: { userId: user.id, name: 'Source graph fixture' } });
+  await prisma.sourceWorkspace.create({ data: {
+    adminUserId: user.id, projectId: project.id, githubAccountId: account.id,
+  } });
+  const team = await prisma.team.create({ data: {
+    userId: user.id, projectId: project.id, name: `Source fixture ${user.id}`,
+    roadmap: [...requiredProjectRoadmap, sourceTaskGraphMilestone],
+  } });
+  const start = await prisma.projectTask.create({ data: {
+    userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
+    title: 'Start', isStart: true, status: 'COMPLETED', inputs: [], outputs: ['Start'],
+  } });
+  const task = await prisma.projectTask.create({ data: {
+    userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
+    title: 'Task', inputs: ['in'], outputs: ['out'],
+  } });
+  await prisma.taskDependency.create({ data: {
+    taskId: task.id, dependsOnTaskId: start.id, outputPort: 'Start', inputPort: 'in',
+  } });
+  const provider: CopilotProvider = {
+    capabilities: copilotCapabilities,
+    launchTask: async () => { throw new Error('Unexpected remote launch'); },
+    getTask: async () => { throw new Error('Unexpected remote lookup'); },
+  };
+  const app = Fastify();
+  registerTeamExecution(app, {
+    prisma, fetcher: fetch, encryptionKey: () => '', copilotProvider: provider,
+    authenticate: async () => user.id, assertStart: async () => {},
+  }, false);
+  context.after(async () => { await app.close(); await prisma.$disconnect(); });
+  const path = `/api/workspace/teams/${team.id}`;
+  const get = async () => {
+    const response = await app.inject({ method: 'GET', url: `${path}/roadmap` });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  let state = await get();
+  assert.deepEqual(state.sourceStages.map((stage: { number: number; title: string }) => [stage.number, stage.title]), [[1, 'Etap 1']]);
+  const create = await app.inject({
+    method: 'POST', url: `${path}/source-stages`,
+    payload: { version: state.version, title: 'Drugi etap', description: 'Opis', color: '#5C9BFF' },
+  });
+
+  await test('Source execution skips Start and requires every task before stage approval', async context => {
+    const databaseUrl = process.env.SOURCE_GRAPH_TEST_DATABASE_URL;
+    if (!databaseUrl) throw new Error('Disposable Source graph test database required.');
+    const url = new URL(databaseUrl);
+    if (url.hostname !== '127.0.0.1' || url.pathname !== '/source_graph_integration' || url.username !== 'source_test') {
+      throw new Error('Refusing to run outside the isolated Source graph test database.');
+    }
+    const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+    const key = Buffer.alloc(32, 7).toString('base64url');
+    const user = await prisma.user.create({ data: { displayName: 'Source execution fixture' } });
+    const account = await prisma.gitHubAccount.create({ data: {
+      userId: user.id, githubUserId: `execution-${user.id}`, login: 'fixture',
+      encryptedAccessToken: encryptSecret('source-test-token', key),
+    } });
+    const project = await prisma.project.create({ data: {
+      userId: user.id, name: 'Source execution fixture', repository: 'fixture/source',
+      mainGithubAccountId: account.id,
+    } });
+    await prisma.sourceWorkspace.create({ data: {
+      adminUserId: user.id, projectId: project.id, githubAccountId: account.id,
+    } });
+    const team = await prisma.team.create({ data: {
+      userId: user.id, projectId: project.id, name: `Execution ${user.id}`, leaderProvider: 'OPENAI',
+      roadmap: [
+        ...requiredProjectRoadmap, sourceTaskGraphMilestone,
+        { id: 'second', title: 'Następny', fields: sourceStageFields(2, '#5C9BFF') },
+      ],
+    } });
+    const botData = { userId: user.id, projectId: project.id, repositoryId: '1',
+      repository: 'fixture/source', defaultBranch: 'main', systemPrompt: 'Use tests.' };
+    const leader = await prisma.bot.create({ data: { ...botData, name: 'Leader' } });
+    const worker = await prisma.bot.create({ data: { ...botData, name: 'Worker' } });
+    const root = await prisma.teamBot.create({ data: { teamId: team.id, botId: leader.id } });
+    await prisma.teamBot.create({ data: { teamId: team.id, botId: worker.id, parentId: root.id } });
+    const start = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
+      title: 'Start', isStart: true, status: 'COMPLETED', inputs: [], outputs: ['Start'],
+    } });
+    const first = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
+      botId: worker.id, title: 'First', inputs: ['in'], outputs: ['out'],
+    } });
+    const second = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
+      botId: worker.id, title: 'Second', description: 'd'.repeat(5000),
+      acceptanceCriteria: Array.from({ length: 10 }, () => 'c'.repeat(700)),
+      inputs: ['in'], outputs: ['out'],
+    } });
+    const laterStart = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'second',
+      title: 'Start Następny', isStart: true, status: 'COMPLETED', inputs: [], outputs: ['Start'],
+    } });
+    const laterTask = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'second',
+      botId: worker.id, title: 'Later', inputs: ['in'], outputs: ['out'],
+    } });
+    await prisma.taskDependency.createMany({ data: [
+      { taskId: first.id, dependsOnTaskId: start.id, outputPort: 'Start', inputPort: 'in' },
+      { taskId: second.id, dependsOnTaskId: first.id, outputPort: 'out', inputPort: 'in' },
+      { taskId: laterTask.id, dependsOnTaskId: laterStart.id, outputPort: 'Start', inputPort: 'in' },
+    ] });
+    const sha = 'a'.repeat(40);
+    const stageBranch = `ccc/roadmap-${team.id}-task-graph`;
+    const testBranch = `ccc/test-${project.id}`;
+    let merges = 0;
+    const pull = { number: 1, html_url: 'https://github.com/fixture/source/pull/1',
+      state: 'open', draft: false, head: { ref: stageBranch, sha }, base: { ref: testBranch } };
+    const fetcher: typeof fetch = async (value, init) => {
+      const path = new URL(String(value)).pathname.replace('/repos/fixture/source', '');
+      if (path.startsWith('/git/ref/heads/')) return Response.json({ object: { sha } });
+      if (path === '/pulls') return Response.json([pull]);
+      if (path === '/pulls/1') return Response.json(pull);
+      if (path.endsWith('/check-runs')) return Response.json({ check_runs: [{ status: 'completed', conclusion: 'success' }] });
+      if (path.endsWith('/status')) return Response.json({ statuses: [] });
+      if (path === '/pulls/1/merge' && init?.method === 'PUT') {
+        merges++;
+        return Response.json({ merged: true, sha });
+      }
+      throw new Error(`Unexpected fixture request: ${path}`);
+    };
+    const provider: CopilotProvider = {
+      capabilities: copilotCapabilities,
+      launchTask: async () => { throw new Error('Unexpected remote launch'); },
+      getTask: async () => { throw new Error('Unexpected remote lookup'); },
+    };
+    const app = Fastify();
+    const controller = registerTeamExecution(app, {
+      prisma, fetcher, encryptionKey: () => key, copilotProvider: provider,
+      authenticate: async () => user.id, assertStart: async () => {}, openAiEnabled: () => true,
+    }, false);
+    context.after(async () => { await controller.stop(); await app.close(); await prisma.$disconnect(); });
+    const path = `/api/workspace/teams/${team.id}/execution`;
+    const tooEarly = await app.inject({
+      method: 'POST', url: `${path}/start`, payload: { milestoneId: 'second', leaderProvider: 'OPENAI' },
+    });
+    assert.equal(tooEarly.statusCode, 409);
+    assert.equal(tooEarly.json().code, 'SOURCE_STAGE_ORDER_REQUIRED');
+    const started = await app.inject({
+      method: 'POST', url: `${path}/start`, payload: { milestoneId: 'task-graph', leaderProvider: 'OPENAI' },
+    });
+    assert.equal(started.statusCode, 202, started.body);
+    const executionId = started.json().executionId as string;
+    const run = await prisma.teamExecution.findUniqueOrThrow({ where: { id: executionId } });
+    const parsed = executionDataSchema.safeParse(run.data);
+    assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+    const data = parsed.data;
+    assert.equal(data.items.length, 2);
+    assert.deepEqual(data.items.find(item => item.taskId === second.id)!.dependsOn, [`t-${first.id}`]);
+    data.phase = 'READY';
+    for (const item of data.items) item.state = 'COMPLETED';
+    await prisma.teamExecution.update({ where: { id: executionId }, data: { state: 'READY', data } });
+    await prisma.projectTask.update({ where: { id: first.id }, data: { status: 'COMPLETED' } });
+    const premature = await app.inject({
+      method: 'POST', url: `${path}/approve-milestone`, payload: { confirmed: true, sha },
+    });
+    assert.equal(premature.statusCode, 409);
+    assert.equal(premature.json().code, 'SOURCE_STAGE_NOT_READY');
+    assert.equal(merges, 0);
+    await prisma.projectTask.update({ where: { id: second.id }, data: { status: 'COMPLETED' } });
+    const approved = await app.inject({
+      method: 'POST', url: `${path}/approve-milestone`, payload: { confirmed: true, sha },
+    });
+    assert.equal(approved.statusCode, 200, approved.body);
+    assert.equal(merges, 1);
+    const roadmap = (await prisma.team.findUniqueOrThrow({ where: { id: team.id } })).roadmap as { id: string; status: string }[];
+    assert.equal(roadmap.find(stage => stage.id === 'task-graph')?.status, 'APPROVED');
+  });
+  assert.equal(create.statusCode, 201, create.body);
+  const stageId = create.json().stage.id as string;
+  assert.equal(create.json().stage.number, 2);
+  state = await get();
+  assert.equal(state.sourceStages[1].hasStart, false);
+  const place = await app.inject({
+    method: 'POST', url: `${path}/source-stages/${stageId}/start`,
+    payload: { version: state.version, position: { x: 700, y: 200 } },
+  });
+  assert.equal(place.statusCode, 201, place.body);
+  const secondStart = place.json().start.id as string;
+  state = await get();
+  const duplicate = await app.inject({
+    method: 'POST', url: `${path}/source-stages/${stageId}/start`,
+    payload: { version: state.version, position: { x: 800, y: 200 } },
+  });
+  assert.equal(duplicate.statusCode, 409);
+  const reorder = await app.inject({
+    method: 'PATCH', url: `${path}/source-stages/${stageId}`,
+    payload: { version: state.version, title: 'Drugi etap', description: 'Opis', number: 1, color: '#E0A444' },
+  });
+  assert.equal(reorder.statusCode, 200, reorder.body);
+  state = await get();
+  assert.deepEqual(state.sourceStages.map((stage: { number: number; title: string }) => [stage.number, stage.title]), [[1, 'Drugi etap'], [2, 'Etap 1']]);
+  const comments = [{ id: 'comment-test', text: 'Grupa', color: '#E0A444', x: 50, y: 50, width: 700, height: 300 }];
+  const saved = await app.inject({
+    method: 'PUT', url: `${path}/task-graph`,
+    payload: {
+      version: state.taskGraphVersion,
+      positions: [
+        { taskId: start.id, x: 50, y: 50 },
+        { taskId: secondStart, x: 700, y: 200 },
+        { taskId: task.id, x: 900, y: 200 },
+      ],
+      connections: [{ sourceTaskId: secondStart, sourcePort: 'Start', targetTaskId: task.id, targetPort: 'in' }],
+      comments,
+    },
+  });
+  assert.equal(saved.statusCode, 200, saved.body);
+  state = await get();
+  assert.deepEqual(state.sourceCanvasComments, comments);
+  assert.equal((await prisma.projectTask.findUniqueOrThrow({ where: { id: task.id } })).milestoneId, stageId);
+  assert.equal(state.sourceGraphTasks.find((item: { id: string }) => item.id === task.id).prerequisites[0].dependsOnTaskId, secondStart);
+  const shared = await app.inject({
+    method: 'PUT', url: `${path}/task-graph`,
+    payload: {
+      version: state.taskGraphVersion,
+      positions: [
+        { taskId: start.id, x: 50, y: 50 },
+        { taskId: secondStart, x: 700, y: 200 },
+        { taskId: task.id, x: 900, y: 200 },
+      ],
+      connections: [
+        { sourceTaskId: start.id, sourcePort: 'Start', targetTaskId: task.id, targetPort: 'in' },
+        { sourceTaskId: secondStart, sourcePort: 'Start', targetTaskId: task.id, targetPort: 'in' },
+      ],
+      comments: [],
+    },
+  });
+  assert.equal(shared.statusCode, 409);
+  state = await get();
+  assert.deepEqual(state.sourceCanvasComments, comments);
+  assert.equal(state.sourceGraphTasks.find((item: { id: string }) => item.id === task.id).prerequisites.length, 1);
+  const stale = await app.inject({
+    method: 'PATCH', url: `${path}/source-stages/${stageId}`,
+    payload: { version: '2020-01-01T00:00:00.000Z', title: 'Stale', description: '', number: 1, color: '#E0A444' },
+  });
+  assert.equal(stale.statusCode, 409);
+});

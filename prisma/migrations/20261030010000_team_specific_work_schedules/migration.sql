@@ -1,0 +1,6 @@
+BEGIN;
+
+ALTER TABLE "WorkSchedule"
+ADD COLUMN "teamSchedules" JSONB NOT NULL DEFAULT '{}'::JSONB;
+
+COMMIT;

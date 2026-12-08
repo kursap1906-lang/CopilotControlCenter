@@ -1,0 +1,2 @@
+ALTER TABLE "Project"
+ADD COLUMN "isDraft" BOOLEAN NOT NULL DEFAULT false;

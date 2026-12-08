@@ -1,0 +1,1658 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum GitHubAccountStatus {
+  ACTIVE
+  REAUTH_REQUIRED
+  REVOKED
+}
+
+enum BotStatus {
+  IDLE
+  RUNNING
+  PAUSED
+  ERROR
+}
+
+enum BotTaskFeedbackRating {
+  UP
+  DOWN
+}
+
+enum StageStatus {
+  PENDING
+  RUNNING
+  TESTING
+  WAITING_APPROVAL
+  APPROVED
+  CHANGES_REQUESTED
+  FAILED
+  PAUSED
+  CANCELLED
+}
+
+enum PullRequestStatus {
+  OPEN
+  CLOSED
+  MERGED
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum DevicePlatform {
+  ANDROID
+  IOS
+  WEB
+}
+
+enum OAuthClientType {
+  BROWSER
+  NATIVE
+}
+
+enum ProjectProgressStage {
+  DISCOVERY
+  PLANNING
+  IMPLEMENTATION
+  BLOCKED
+  VALIDATION
+}
+
+enum ProjectTaskStatus {
+  TODO
+  IN_PROGRESS
+  BLOCKED
+  COMPLETED
+}
+
+enum TaskPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum BotMessageRole {
+  USER
+  ASSISTANT
+  CONTEXT
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum BotMessageStatus {
+  DRAFT
+  SENT
+  FAILED
+}
+
+enum AiAnalysisKind {
+  TEAM_TASKS
+  TEAM_COORDINATION
+  REPOSITORY_CONTEXT
+  PROJECT_BRIEF_SPECIFICATION
+  PROJECT_BRIEF
+  DIAGNOSTIC
+}
+
+enum AiAnalysisStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  UNKNOWN
+  PAUSED
+  CANCELLED
+}
+
+enum SdkMetadataStatus {
+  QUEUED
+  RUNNING
+  READY
+  FAILED
+}
+
+enum ProjectHelpRequestStatus {
+  OPEN
+  RESOLVED
+}
+
+model User {
+  id                        String                        @id @default(cuid())
+  role                      UserRole                      @default(USER)
+  email                     String?                       @unique
+  passwordHash              String?                       @db.Text
+  identityGitHubUserId      String?                       @unique
+  identityLogin             String?
+  displayName               String?
+  bio                       String?                       @db.Text
+  avatarUrl                 String?                       @db.Text
+  lockedAt                  DateTime?                     @db.Timestamptz(6)
+  lockedReason              String?                       @db.Text
+  workspaceAutomation       Json                          @default("{}") @db.JsonB
+  createdAt                 DateTime                      @default(now()) @db.Timestamptz(6)
+  updatedAt                 DateTime                      @updatedAt @db.Timestamptz(6)
+  githubAccounts            GitHubAccount[]
+  sessions                  AuthSession[]
+  oauthFlows                OAuthFlow[]
+  oauthHandoffs             OAuthHandoff[]
+  bots                      Bot[]
+  botDefinitions            BotDefinition[]
+  customBotElements         CustomBotElement[]
+  workspaceFiles            WorkspaceFile[]
+  projects                  Project[]
+  uploadedDocumentVersions  DocumentVersion[]
+  teams                     Team[]
+  projectTasks              ProjectTask[]
+  projectMessages           ProjectMessage[]
+  projectHelpRequests       ProjectHelpRequest[]
+  projectCheckpoints        ProjectCheckpoint[]
+  reviewEvidence            ReviewEvidence[]
+  workSchedule              WorkSchedule?
+  aiCostPolicy              AiCostPolicy?
+  taskRuns                  TaskRun[]
+  costBudget                CostBudget?
+  costEntries               CostEntry[]
+  notifications             Notification[]
+  auditEvents               AuditEvent[]
+  devices                   PushDevice[]
+  aiAnalyses                AiAnalysis[]
+  sdkCostPolicy             SdkCostPolicy?
+  tokenWallet               TokenWallet?
+  briefTokenPools           ProjectBriefTokenPool[]
+  tokenEntries              TokenEntry[]
+  integrationConnections    IntegrationConnection[]
+  botTaskFeedback           BotTaskFeedback[]
+  notificationSettings      NotificationSettings?
+  webPushSubscriptions      WebPushSubscription[]
+  notificationLinks         NotificationLinkToken[]
+  notificationDeliveries    NotificationDeliveryLog[]
+  communityConversationsOne CommunityConversation[]       @relation("CommunityConversationParticipantOne")
+  communityConversationsTwo CommunityConversation[]       @relation("CommunityConversationParticipantTwo")
+  communityMessages         CommunityMessage[]
+  communityPublications     CommunityProjectPublication[]
+  communityMedia            CommunityMedia[]
+  communityListings         CommunityListing[]
+  communityComments         CommunityComment[]
+  communityRatings          CommunityRating[]
+  communitySaved            CommunitySavedProject[]
+  communityDownloads        CommunityDownload[]
+  communityFollowing        CommunityFollow[]             @relation("CommunityFollower")
+  communityFollowers        CommunityFollow[]             @relation("CommunityFollowed")
+  communityChatMessages     CommunityChatMessage[]
+  communityChatBan          CommunityChatBan?             @relation("ChatBannedUser")
+  communityChatBansIssued   CommunityChatBan[]            @relation("ChatBanAdministrator")
+  communityProfile          CommunityProfile?
+  sourceWorkspace            SourceWorkspace?              @relation("SourceWorkspaceAdmin")
+}
+
+model TokenWallet {
+  userId         String   @id
+  balanceMicros  BigInt   @default(0)
+  reservedMicros BigInt   @default(0)
+  plan           String?
+  grantMonth     String?  @db.VarChar(7)
+  grantedMicros  BigInt   @default(0)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+  user           User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+model TokenEntry {
+  id            String   @id @default(cuid())
+  userId        String
+  key           String
+  kind          String
+  amountMicros  BigInt
+  reservedDelta BigInt   @default(0)
+  analysisId    String?
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  user          User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, key])
+  @@index([userId, createdAt])
+}
+
+model AuthSession {
+  id            String    @id @default(cuid())
+  userId        String
+  tokenHash     String    @unique
+  csrfTokenHash String
+  expiresAt     DateTime  @db.Timestamptz(6)
+  revokedAt     DateTime? @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(6)
+  user          User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, expiresAt])
+}
+
+model OAuthFlow {
+  id                    String          @id @default(cuid())
+  userId                String?
+  stateHash             String          @unique
+  encryptedCodeVerifier String          @db.Text
+  client                OAuthClientType @default(BROWSER)
+  expiresAt             DateTime        @db.Timestamptz(6)
+  consumedAt            DateTime?       @db.Timestamptz(6)
+  createdAt             DateTime        @default(now()) @db.Timestamptz(6)
+  user                  User?           @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([expiresAt, consumedAt])
+}
+
+model GitHubAccount {
+  id                      String              @id @default(cuid())
+  userId                  String
+  githubUserId            String
+  login                   String
+  githubAppInstallationId Int?                @unique
+  encryptedAccessToken    String              @db.Text
+  encryptedRefreshToken   String?             @db.Text
+  tokenExpiresAt          DateTime?           @db.Timestamptz(6)
+  scopes                  String[]            @default([])
+  status                  GitHubAccountStatus @default(ACTIVE)
+  createdAt               DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt               DateTime            @updatedAt @db.Timestamptz(6)
+  user                    User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  projects                Project[]
+  webhookDeliveries       WebhookDelivery[]
+  sdkMetadata             SdkAccountMetadata?
+  sourceWorkspaces        SourceWorkspace[]
+
+  @@unique([userId, githubUserId])
+  @@index([userId, status])
+}
+
+model Bot {
+  id              String            @id @default(cuid())
+  userId          String
+  projectId       String
+  name            String
+  avatarUrl       String?
+  repositoryId    String
+  repository      String
+  defaultBranch   String
+  systemPrompt    String            @db.Text
+  definitionId    String?
+  automation      Json              @default("{}") @db.JsonB
+  status          BotStatus         @default(IDLE)
+  createdAt       DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime          @updatedAt @db.Timestamptz(6)
+  user            User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  project         Project           @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  definition      BotDefinition?    @relation(fields: [definitionId], references: [id], onDelete: Restrict)
+  assignedTasks   ProjectTask[]
+  taskRuns        TaskRun[]
+  messages        BotMessage[]
+  workSchedule    BotWorkSchedule?
+  stages          Stage[]
+  teamMemberships TeamBot[]
+  notifications   Notification[]
+  integrations    BotIntegration[]
+  auditEvents     AuditEvent[]
+  taskFeedback    BotTaskFeedback[]
+
+  @@index([userId, status])
+  @@index([projectId, repositoryId])
+  @@index([definitionId])
+}
+
+model BotDefinition {
+  id                 String                 @id @default(cuid())
+  userId             String
+  name               String
+  role               String
+  description        String                 @default("") @db.Text
+  systemPrompt       String                 @db.Text
+  skills             String[]               @default([])
+  template           Json                   @default("{}") @db.JsonB
+  isOfficial         Boolean                @default(false)
+  isPublic           Boolean                @default(false)
+  sourceDefinitionId String?
+  sourceAuthorId     String?
+  deletedAt          DateTime?              @db.Timestamptz(6)
+  createdAt          DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime               @updatedAt @db.Timestamptz(6)
+  user               User                   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  instances          Bot[]
+  versions           BotDefinitionVersion[]
+
+  @@unique([userId, name])
+  @@unique([userId, sourceDefinitionId])
+  @@index([userId, updatedAt])
+  @@index([deletedAt])
+  @@index([isPublic, updatedAt])
+}
+
+model CustomBotElement {
+  id        String   @id @default(cuid())
+  userId    String
+  kind      String
+  name      String
+  category  String
+  content   Json     @db.JsonB
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, kind])
+}
+
+model BotCatalogAvailability {
+  id        String   @id
+  overrides Json     @default("{}") @db.JsonB
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+}
+
+model AntivirusSettings {
+  id        String   @id
+  enabled   Boolean  @default(true)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+}
+
+model BotDefinitionVersion {
+  id           String        @id @default(cuid())
+  definitionId String
+  version      Int
+  snapshot     Json          @db.JsonB
+  createdAt    DateTime      @default(now()) @db.Timestamptz(6)
+  definition   BotDefinition @relation(fields: [definitionId], references: [id], onDelete: Cascade)
+
+  @@unique([definitionId, version])
+  @@index([definitionId, createdAt])
+}
+
+model Project {
+  id                    String                        @id @default(cuid())
+  userId                String
+  name                  String
+  projectType           String                        @default("APPLICATION_CREATION")
+  description           String                        @default("") @db.Text
+  repository            String?
+  repositoryId          String?
+  defaultBranch         String?
+  mainGithubAccountId   String?
+  brief                 String                        @default("") @db.Text
+  briefSurveyDraft      Json?                         @db.JsonB
+  briefBackgroundSettings Json?                       @db.JsonB
+  repositoryContext     String                        @default("") @db.Text
+  isDraft               Boolean                       @default(false)
+  deletedAt             DateTime?                     @db.Timestamptz(6)
+  aiAnalyses            AiAnalysis[]
+  briefTokenPools       ProjectBriefTokenPool[]
+  researchSources       ProjectResearchSource[]
+  createdAt             DateTime                      @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime                      @updatedAt @db.Timestamptz(6)
+  user                  User                          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  mainGithubAccount     GitHubAccount?                @relation(fields: [mainGithubAccountId], references: [id], onDelete: Restrict)
+  documents             Document[]
+  scans                 ProjectScan[]
+  tasks                 ProjectTask[]
+  messages              ProjectMessage[]
+  helpRequests          ProjectHelpRequest[]
+  checkpoints           ProjectCheckpoint[]
+  teams                 Team[]
+  bots                  Bot[]
+  files                 WorkspaceFile[]
+  communityPublications CommunityProjectPublication[]
+  applicationControl    ApplicationControl?
+  applicationIncidents  ApplicationIncident[]
+  applicationEvents     ApplicationEvent[]
+  briefEditQueue        ProjectBriefQueuedEdit[]
+  sourceWorkspace       SourceWorkspace?
+
+  @@index([userId, updatedAt])
+  @@index([userId, deletedAt, updatedAt])
+  @@index([mainGithubAccountId])
+}
+
+model ApplicationControl {
+  projectId       String    @id
+  teamId          String?
+  enabled         Boolean   @default(false)
+  intervalMinutes Int       @default(1440)
+  tokenHash       String?   @unique
+  nextReviewAt    DateTime  @default(now()) @db.Timestamptz(6)
+  lastReviewAt    DateTime? @db.Timestamptz(6)
+  lastError       String?   @db.Text
+  leaseUntil      DateTime? @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  project         Project   @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  team            Team?     @relation(fields: [teamId], references: [id], onDelete: SetNull)
+
+  @@index([enabled, nextReviewAt])
+}
+
+model SourceWorkspace {
+  id              String        @id @default(cuid())
+  adminUserId     String        @unique
+  projectId       String        @unique
+  githubAccountId String
+  createdAt       DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(6)
+  adminUser       User          @relation("SourceWorkspaceAdmin", fields: [adminUserId], references: [id], onDelete: Restrict)
+  project         Project       @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  githubAccount   GitHubAccount @relation(fields: [githubAccountId], references: [id], onDelete: Restrict)
+
+  @@index([githubAccountId])
+}
+
+model ApplicationIncident {
+  id                 String             @id @default(cuid())
+  projectId          String
+  fingerprint        String
+  kind               String
+  severity           String
+  priority           Int
+  status             String             @default("OPEN")
+  title              String
+  report             Json               @db.JsonB
+  occurrences        Int                @default(1)
+  plannedOccurrences Int?
+  milestoneId        String?
+  executionId        String?
+  verification       Json?              @db.JsonB
+  firstSeenAt        DateTime           @default(now()) @db.Timestamptz(6)
+  lastSeenAt         DateTime           @default(now()) @db.Timestamptz(6)
+  resolvedAt         DateTime?          @db.Timestamptz(6)
+  project            Project            @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  events             ApplicationEvent[]
+
+  @@unique([projectId, fingerprint])
+  @@index([projectId, status, priority, firstSeenAt])
+}
+
+model ApplicationEvent {
+  id         String              @id @default(cuid())
+  projectId  String
+  eventId    String
+  incidentId String
+  report     Json                @db.JsonB
+  receivedAt DateTime            @default(now()) @db.Timestamptz(6)
+  project    Project             @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  incident   ApplicationIncident @relation(fields: [incidentId], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, eventId])
+  @@index([projectId, receivedAt, id])
+}
+
+model ProjectResearchSource {
+  id                 String    @id @default(cuid())
+  projectId          String
+  title              String    @db.VarChar(300)
+  url                String    @db.Text
+  licenseId          String?   @db.VarChar(32)
+  licenseUrl         String?   @db.Text
+  creator            String?   @db.VarChar(200)
+  excerpt            String?   @db.Text
+  attribution        String?   @db.Text
+  embedding          Json?     @db.JsonB
+  licenseStatus      String    @default("NOT_CHECKED") @db.VarChar(32)
+  retentionAllowed   Boolean   @default(false)
+  retentionErrorCode String?   @db.VarChar(80)
+  licenseCheckedAt   DateTime? @db.Timestamptz(6)
+  licenseErrorCode   String?   @db.VarChar(80)
+  createdAt          DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @db.Timestamptz(6)
+  project            Project   @relation(fields: [projectId], references: [id], onDelete: Restrict)
+
+  @@unique([projectId, url])
+  @@index([projectId, licenseStatus, updatedAt])
+}
+
+model Team {
+  id                 String               @id @default(cuid())
+  userId             String
+  name               String
+  leaderProvider     String               @default("GITHUB")
+  description        String               @default("") @db.Text
+  botDefinitionIds   String[]             @default([])
+  roadmap            Json                 @default("[]") @db.JsonB
+  sourceCanvasComments Json                @default("[]") @db.JsonB
+  projectId          String?
+  deletedAt          DateTime?            @db.Timestamptz(6)
+  createdAt          DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime             @updatedAt @db.Timestamptz(6)
+  user               User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  bots               TeamBot[]
+  project            Project?             @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  tasks              ProjectTask[]
+  aiAnalyses         AiAnalysis[]
+  documents          Document[]
+  executions         TeamExecution[]
+  maintainedProjects ApplicationControl[]
+
+  @@unique([userId, name])
+  @@index([userId, updatedAt])
+  @@index([userId, deletedAt, updatedAt])
+  @@index([projectId])
+}
+
+model TeamExecution {
+  id         String    @id @default(cuid())
+  teamId     String
+  state      String
+  data       Json      @db.JsonB
+  leaseUntil DateTime?
+  createdAt  DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt  DateTime  @updatedAt @db.Timestamptz(6)
+  team       Team      @relation(fields: [teamId], references: [id], onDelete: Restrict)
+
+  @@index([teamId, createdAt])
+  @@index([state, leaseUntil])
+}
+
+model TeamBot {
+  id        String    @id @default(cuid())
+  teamId    String
+  botId     String
+  parentId  String?
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  team      Team      @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  bot       Bot       @relation(fields: [botId], references: [id], onDelete: Restrict)
+  parent    TeamBot?  @relation("TeamHierarchy", fields: [parentId], references: [id], onDelete: Restrict)
+  children  TeamBot[] @relation("TeamHierarchy")
+
+  @@unique([teamId, botId])
+  @@index([botId])
+  @@index([parentId])
+}
+
+model ProjectScan {
+  id             String               @id @default(cuid())
+  projectId      String
+  accountLogin   String
+  repository     String
+  branch         String
+  commitSha      String
+  lifecycleStage ProjectProgressStage
+  filesScanned   Int
+  sourceFiles    Int
+  testFiles      Int
+  openItems      Int
+  taskCounts     Json                 @db.JsonB
+  technologies   String[]
+  evidenceFiles  String[]
+  treeTruncated  Boolean              @default(false)
+  summary        String               @db.Text
+  scannedAt      DateTime             @default(now()) @db.Timestamptz(6)
+  project        Project              @relation(fields: [projectId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, scannedAt])
+  @@index([repository, scannedAt])
+}
+
+model ProjectTask {
+  id                 String            @id @default(cuid())
+  projectId          String
+  userId             String
+  title              String
+  description        String            @default("") @db.Text
+  status             ProjectTaskStatus @default(TODO)
+  priority           TaskPriority      @default(NORMAL)
+  isStart            Boolean           @default(false)
+  botId              String?
+  teamId             String?
+  githubStageId      String?           @unique
+  milestoneId        String?           @db.VarChar(50)
+  estimatedMinutes   Int?
+  acceptanceCriteria String[]          @default([])
+  fileScopes         String[]          @default([])
+  inputs             String[]          @default(["Wejście"])
+  outputs            String[]          @default(["Wyjście"])
+  canvasPosition     Json?             @db.JsonB
+  createdAt          DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime          @updatedAt @db.Timestamptz(6)
+  project            Project           @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  user               User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  bot                Bot?              @relation(fields: [botId], references: [id], onDelete: Restrict)
+  team               Team?             @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  prerequisites      TaskDependency[]  @relation("TaskPrerequisites")
+  dependents         TaskDependency[]  @relation("TaskDependents")
+  runs               TaskRun[]
+  botFeedback        BotTaskFeedback[]
+  githubStage        Stage?            @relation(fields: [githubStageId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, status, updatedAt])
+  @@index([userId, updatedAt])
+  @@index([teamId, botId])
+  @@index([teamId, milestoneId, status])
+}
+
+model BotMessage {
+  id             String           @id @default(cuid())
+  botId          String
+  role           BotMessageRole   @default(USER)
+  status         BotMessageStatus @default(DRAFT)
+  content        String           @default("") @db.Text
+  teamId         String?
+  executionId    String?
+  recipientBotId String?
+  taskId         String?
+  eventKey       String?          @unique
+  payload        Json?            @db.JsonB
+  createdAt      DateTime         @default(now()) @db.Timestamptz(6)
+  bot            Bot              @relation(fields: [botId], references: [id], onDelete: Restrict)
+  files          WorkspaceFile[]
+
+  @@index([botId, createdAt])
+  @@index([teamId, createdAt])
+}
+
+model BotProfileMetric {
+  fingerprint              String    @id @db.VarChar(64)
+  usageCount               Int       @default(0)
+  positiveFeedbackCount    Int       @default(0)
+  negativeFeedbackCount    Int       @default(0)
+  recentRatings            String[]  @default([])
+  testDueSince             DateTime? @db.Timestamptz(6)
+  lastAssessmentUsageCount Int       @default(0)
+  createdAt                DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime  @updatedAt @db.Timestamptz(6)
+}
+
+model BotTaskUsage {
+  taskKey            String   @id @db.VarChar(64)
+  profileFingerprint String   @db.VarChar(64)
+  createdAt          DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([profileFingerprint, createdAt])
+}
+
+model BotTaskFeedback {
+  id                 String                @id @default(cuid())
+  userId             String
+  taskId             String
+  botId              String
+  profileFingerprint String                @db.VarChar(64)
+  rating             BotTaskFeedbackRating
+  reason             String?               @db.Text
+  logs               Json?                 @db.JsonB
+  createdAt          DateTime              @default(now()) @db.Timestamptz(6)
+  expiresAt          DateTime              @db.Timestamptz(6)
+  user               User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  task               ProjectTask           @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  bot                Bot                   @relation(fields: [botId], references: [id], onDelete: Restrict)
+
+  @@unique([taskId, botId])
+  @@index([profileFingerprint, createdAt])
+  @@index([expiresAt])
+}
+
+model BotWorkSchedule {
+  id         String   @id @default(cuid())
+  botId      String   @unique
+  timezone   String
+  enabled    Boolean  @default(true)
+  days       Int[]
+  startTime  String
+  endTime    String
+  exceptions Json     @default("[]") @db.JsonB
+  updatedAt  DateTime @updatedAt @db.Timestamptz(6)
+  bot        Bot      @relation(fields: [botId], references: [id], onDelete: Restrict)
+}
+
+model AiBudgetPeriod {
+  month          String       @id @db.VarChar(7)
+  reservedMicros BigInt       @default(0)
+  spentMicros    BigInt       @default(0)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
+  analyses       AiAnalysis[]
+}
+
+model SdkCostPolicy {
+  userId                 String   @id
+  monthlyExtraLimitMinor Int
+  monthlyLicenseMinor    Int?
+  extraUsageMinor        Int?
+  extraUsageMonth        String?
+  updatedAt              DateTime @updatedAt @db.Timestamptz(6)
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+model SdkAccountMetadata {
+  githubAccountId String            @id
+  status          SdkMetadataStatus @default(QUEUED)
+  leaseToken      String?           @db.Uuid
+  leaseExpiresAt  DateTime?         @db.Timestamptz(6)
+  catalog         Json?             @db.JsonB
+  quota           Json?             @db.JsonB
+  fetchedAt       DateTime?         @db.Timestamptz(6)
+  requestedAt     DateTime          @default(now()) @db.Timestamptz(6)
+  errorCode       String?
+  errorMessage    String?           @db.Text
+  githubAccount   GitHubAccount     @relation(fields: [githubAccountId], references: [id], onDelete: Restrict)
+
+  @@index([status, requestedAt])
+}
+
+model SdkTaskRunnerHeartbeat {
+  id            String   @id
+  capabilities  String[] @default([])
+  lastSeenAt    DateTime @db.Timestamptz(6)
+  workerVersion String?
+}
+
+model AiAnalysis {
+  id                      String                   @id @default(cuid())
+  userId                  String
+  projectId               String?
+  teamId                  String?
+  kind                    AiAnalysisKind
+  status                  AiAnalysisStatus         @default(QUEUED)
+  requestKey              String                   @db.Uuid
+  inputFingerprint        String                   @db.VarChar(64)
+  inputContext            Json?                    @db.JsonB
+  model                   String
+  inputTokenLimit         Int                      @default(272000)
+  outputTokenLimit        Int                      @default(16384)
+  budgetMonth             String                   @db.VarChar(7)
+  reservedCostMicros      Int                      @default(1000000)
+  walletReservation       Boolean                  @default(false)
+  briefTokenPoolId        String?
+  estimatedCostMicros     Int?
+  inputTokens             Int?
+  cachedTokens            Int?
+  outputTokens            Int?
+  providerResponseId      String?
+  providerStartedAt       DateTime?                @db.Timestamptz(6)
+  pauseRequestedAt        DateTime?                @db.Timestamptz(6)
+  cancelRequestedAt       DateTime?                @db.Timestamptz(6)
+  leaseToken              String?                  @db.Uuid
+  leaseExpiresAt          DateTime?                @db.Timestamptz(6)
+  result                  Json?                    @db.JsonB
+  errorCode               String?
+  errorMessage            String?                  @db.Text
+  createdAt               DateTime                 @default(now()) @db.Timestamptz(6)
+  updatedAt               DateTime                 @updatedAt @db.Timestamptz(6)
+  finishedAt              DateTime?                @db.Timestamptz(6)
+  user                    User                     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  project                 Project?                 @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  team                    Team?                    @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  budget                  AiBudgetPeriod           @relation(fields: [budgetMonth], references: [month], onDelete: Restrict)
+  briefTokenPool          ProjectBriefTokenPool?    @relation(fields: [briefTokenPoolId], references: [id], onDelete: Restrict)
+  projectBriefCheckpoints ProjectBriefCheckpoint[]
+  queuedBriefEdits        ProjectBriefQueuedEdit[]
+
+  @@unique([userId, requestKey])
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([projectId, createdAt])
+  @@index([teamId, createdAt])
+}
+
+model ProjectBriefTokenPool {
+  id              String       @id
+  userId          String
+  projectId       String
+  approvedMicros  BigInt
+  availableMicros BigInt       @default(0)
+  closedAt        DateTime?    @db.Timestamptz(6)
+  updatedAt       DateTime     @updatedAt @db.Timestamptz(6)
+  analyses        AiAnalysis[]
+  user            User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  project         Project      @relation(fields: [projectId], references: [id], onDelete: Restrict)
+
+  @@index([userId, projectId])
+}
+
+model AiCostPolicy {
+  userId                    String   @id
+  chatActionLimitMicros     Int      @default(1000000)
+  pdfActionLimitMicros      Int      @default(1000000)
+  analysisActionLimitMicros Int      @default(1000000)
+  inputTokenLimit           Int      @default(272000)
+  outputTokenLimit          Int      @default(16384)
+  complexModelEnabled       Boolean  @default(false)
+  updatedAt                 DateTime @updatedAt @db.Timestamptz(6)
+  user                      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+model WorkspaceFile {
+  id                           String                @id @default(cuid())
+  userId                       String
+  projectId                    String?
+  messageId                    String?
+  transitionId                 String?
+  filename                     String
+  sizeBytes                    Int
+  contentHash                  String
+  isProjectBriefReferenceImage Boolean               @default(false)
+  projectBriefApprovalPending  Boolean               @default(false)
+  encryptedContent             String                @db.Text
+  createdAt                    DateTime              @default(now()) @db.Timestamptz(6)
+  user                         User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  project                      Project?              @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  message                      BotMessage?           @relation(fields: [messageId], references: [id], onDelete: Restrict)
+  transition                   StageTransitionEvent? @relation(fields: [transitionId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([messageId, createdAt])
+  @@index([transitionId, createdAt])
+  @@index([userId, createdAt])
+}
+
+model ProjectBriefCheckpoint {
+  id            String     @id @default(cuid())
+  analysisId    String
+  checkpointKey String     @db.VarChar(100)
+  phase         String     @db.VarChar(32)
+  version       Int        @default(1)
+  inputHash     String     @db.VarChar(64)
+  result        Json       @db.JsonB
+  costMicros    Int        @default(0)
+  createdAt     DateTime   @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime   @updatedAt @db.Timestamptz(6)
+  analysis      AiAnalysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+
+  @@unique([analysisId, checkpointKey])
+  @@index([analysisId, phase])
+}
+
+model ProjectBriefQueuedEdit {
+  id         String     @id @default(cuid())
+  userId     String
+  projectId  String
+  analysisId String
+  requestKey String     @db.Uuid
+  targetKind String     @db.VarChar(16)
+  targetId   String     @db.VarChar(100)
+  message    String     @db.Text
+  status     String     @default("QUEUED") @db.VarChar(16)
+  createdAt  DateTime   @default(now()) @db.Timestamptz(6)
+  updatedAt  DateTime   @updatedAt @db.Timestamptz(6)
+  finishedAt DateTime?  @db.Timestamptz(6)
+  project    Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  analysis   AiAnalysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, requestKey])
+  @@index([analysisId, status, createdAt])
+  @@index([projectId, createdAt])
+}
+
+model ProjectMessage {
+  id           String   @id @default(cuid())
+  projectId    String
+  authorUserId String
+  content      String   @db.Text
+  createdAt    DateTime @default(now()) @db.Timestamptz(6)
+  project      Project  @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  author       User     @relation(fields: [authorUserId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([authorUserId, createdAt])
+}
+
+model ProjectHelpRequest {
+  id           String                   @id @default(cuid())
+  projectId    String
+  authorUserId String
+  title        String
+  description  String                   @default("") @db.Text
+  status       ProjectHelpRequestStatus @default(OPEN)
+  createdAt    DateTime                 @default(now()) @db.Timestamptz(6)
+  resolvedAt   DateTime?                @db.Timestamptz(6)
+  project      Project                  @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  author       User                     @relation(fields: [authorUserId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, status, createdAt])
+  @@index([authorUserId, createdAt])
+}
+
+model ProjectCheckpoint {
+  id            String                @id @default(cuid())
+  projectId     String
+  authorUserId  String
+  title         String
+  notes         String                @default("") @db.Text
+  commitSha     String?
+  progressStage ProjectProgressStage?
+  createdAt     DateTime              @default(now()) @db.Timestamptz(6)
+  project       Project               @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  author        User                  @relation(fields: [authorUserId], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([authorUserId, createdAt])
+}
+
+model TaskDependency {
+  id              String      @id @default(cuid())
+  taskId          String
+  dependsOnTaskId String
+  outputPort      String      @default("Wyjście") @db.VarChar(100)
+  inputPort       String      @default("Wejście") @db.VarChar(100)
+  createdAt       DateTime    @default(now()) @db.Timestamptz(6)
+  task            ProjectTask @relation("TaskPrerequisites", fields: [taskId], references: [id], onDelete: Restrict)
+  dependsOn       ProjectTask @relation("TaskDependents", fields: [dependsOnTaskId], references: [id], onDelete: Restrict)
+
+  @@unique([taskId, dependsOnTaskId])
+  @@index([dependsOnTaskId])
+}
+
+model Document {
+  id                          String            @id @default(cuid())
+  projectId                   String
+  teamId                      String?
+  filename                    String
+  currentVersion              Int               @default(1)
+  projectBriefApprovalPending Boolean           @default(false)
+  createdAt                   DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt                   DateTime          @updatedAt @db.Timestamptz(6)
+  deletedAt                   DateTime?         @db.Timestamptz(6)
+  project                     Project           @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  team                        Team?             @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  versions                    DocumentVersion[]
+
+  @@index([projectId, deletedAt, updatedAt])
+  @@index([teamId])
+}
+
+model DocumentVersion {
+  id               String   @id @default(cuid())
+  documentId       String
+  uploadedById     String
+  version          Int
+  contentHash      String
+  sizeBytes        Int
+  pageCount        Int
+  encryptedContent String   @db.Text
+  extractedText    String   @db.Text
+  createdAt        DateTime @default(now()) @db.Timestamptz(6)
+  document         Document @relation(fields: [documentId], references: [id], onDelete: Restrict)
+  uploadedBy       User     @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@unique([documentId, version])
+  @@index([uploadedById, createdAt])
+}
+
+model Stage {
+  id                 String                 @id @default(cuid())
+  botId              String
+  number             Int
+  title              String
+  description        String                 @db.Text
+  acceptanceCriteria String[]
+  status             StageStatus            @default(PENDING)
+  branchName         String?
+  testResults        Json?                  @db.JsonB
+  approvedAt         DateTime?              @db.Timestamptz(6)
+  createdAt          DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime               @updatedAt @db.Timestamptz(6)
+  bot                Bot                    @relation(fields: [botId], references: [id], onDelete: Restrict)
+  transitions        StageTransitionEvent[]
+  jobs               BackgroundJob[]
+  pullRequests       PullRequest[]
+  notifications      Notification[]
+  auditEvents        AuditEvent[]
+  projectTask        ProjectTask?
+
+  @@unique([botId, number])
+  @@index([botId, status, number])
+}
+
+model StageTransitionEvent {
+  id         String          @id @default(cuid())
+  stageId    String
+  fromStatus StageStatus?
+  toStatus   StageStatus
+  details    Json?           @db.JsonB
+  createdAt  DateTime        @default(now()) @db.Timestamptz(6)
+  stage      Stage           @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  files      WorkspaceFile[]
+
+  @@index([stageId, createdAt])
+}
+
+model BackgroundJob {
+  id             String    @id @default(cuid())
+  stageId        String
+  idempotencyKey String    @unique
+  status         JobStatus @default(PENDING)
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(5)
+  availableAt    DateTime  @default(now()) @db.Timestamptz(6)
+  lockedAt       DateTime? @db.Timestamptz(6)
+  externalTaskId String?
+  lastError      String?   @db.Text
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+  stage          Stage     @relation(fields: [stageId], references: [id], onDelete: Restrict)
+
+  @@index([status, availableAt])
+  @@index([stageId, status])
+}
+
+model PullRequest {
+  id         String               @id @default(cuid())
+  stageId    String
+  repository String
+  number     Int
+  title      String
+  url        String
+  headBranch String
+  baseBranch String
+  status     PullRequestStatus    @default(OPEN)
+  ciStatus   String?
+  createdAt  DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt  DateTime             @updatedAt @db.Timestamptz(6)
+  stage      Stage                @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  comments   PullRequestComment[]
+  evidence   ReviewEvidence[]
+
+  @@unique([repository, number])
+  @@index([stageId, status])
+}
+
+model PullRequestComment {
+  id              String      @id @default(cuid())
+  pullRequestId   String
+  githubCommentId String
+  authorLogin     String
+  body            String      @db.Text
+  htmlUrl         String
+  postedAt        DateTime    @db.Timestamptz(6)
+  updatedAt       DateTime    @db.Timestamptz(6)
+  pullRequest     PullRequest @relation(fields: [pullRequestId], references: [id], onDelete: Restrict)
+
+  @@unique([pullRequestId, githubCommentId])
+  @@index([pullRequestId, postedAt])
+}
+
+model WebhookDelivery {
+  id              String        @id @default(cuid())
+  githubAccountId String
+  deliveryId      String
+  eventName       String
+  payloadSha256   String
+  receivedAt      DateTime      @default(now()) @db.Timestamptz(6)
+  processedAt     DateTime?     @db.Timestamptz(6)
+  githubAccount   GitHubAccount @relation(fields: [githubAccountId], references: [id], onDelete: Restrict)
+
+  @@unique([githubAccountId, deliveryId])
+  @@index([receivedAt])
+}
+
+model OAuthHandoff {
+  id         String    @id @default(cuid())
+  userId     String
+  tokenHash  String    @unique
+  stateHash  String
+  expiresAt  DateTime  @db.Timestamptz(6)
+  consumedAt DateTime? @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(6)
+  user       User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([expiresAt, consumedAt])
+  @@index([stateHash, consumedAt])
+}
+
+model Notification {
+  id                String                    @id @default(cuid())
+  userId            String
+  botId             String?
+  stageId           String?
+  type              String
+  title             String
+  body              String                    @db.Text
+  readAt            DateTime?                 @db.Timestamptz(6)
+  createdAt         DateTime                  @default(now()) @db.Timestamptz(6)
+  user              User                      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  bot               Bot?                      @relation(fields: [botId], references: [id], onDelete: Restrict)
+  stage             Stage?                    @relation(fields: [stageId], references: [id], onDelete: Restrict)
+  deliveries        IntegrationDelivery[]
+  channelDeliveries NotificationDeliveryLog[]
+
+  @@index([userId, readAt, createdAt])
+}
+
+model CommunityChatMessage {
+  id        String   @id @default(cuid())
+  authorId  String
+  content   String   @db.Text
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  author    User     @relation(fields: [authorId], references: [id], onDelete: Restrict)
+
+  @@index([createdAt, id])
+  @@index([authorId, createdAt])
+}
+
+model CommunityChatBan {
+  userId    String    @id
+  adminId   String
+  reason    String    @db.Text
+  expiresAt DateTime? @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  user      User      @relation("ChatBannedUser", fields: [userId], references: [id], onDelete: Cascade)
+  admin     User      @relation("ChatBanAdministrator", fields: [adminId], references: [id], onDelete: Restrict)
+}
+
+model CommunityProfile {
+  userId       String   @id
+  skills       String[] @default([])
+  interests    String[] @default([])
+  portfolioUrl String?
+  websiteUrl   String?
+  availability String   @default("NOT_SPECIFIED")
+  contactNote  String   @default("") @db.Text
+  updatedAt    DateTime @updatedAt @db.Timestamptz(6)
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model CommunityConversation {
+  id               String             @id @default(cuid())
+  participantOneId String
+  participantTwoId String
+  createdAt        DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime           @updatedAt @db.Timestamptz(6)
+  participantOne   User               @relation("CommunityConversationParticipantOne", fields: [participantOneId], references: [id], onDelete: Restrict)
+  participantTwo   User               @relation("CommunityConversationParticipantTwo", fields: [participantTwoId], references: [id], onDelete: Restrict)
+  messages         CommunityMessage[]
+
+  @@unique([participantOneId, participantTwoId])
+  @@index([participantOneId, updatedAt])
+  @@index([participantTwoId, updatedAt])
+}
+
+model CommunityMessage {
+  id             String                @id @default(cuid())
+  conversationId String
+  senderId       String
+  content        String                @db.Text
+  readAt         DateTime?             @db.Timestamptz(6)
+  createdAt      DateTime              @default(now()) @db.Timestamptz(6)
+  conversation   CommunityConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender         User                  @relation(fields: [senderId], references: [id], onDelete: Restrict)
+
+  @@index([conversationId, createdAt])
+  @@index([conversationId, senderId, readAt])
+}
+
+model CommunityProjectPublication {
+  id          String                  @id @default(cuid())
+  ownerId     String
+  projectId   String
+  title       String
+  summary     String                  @default("") @db.Text
+  kind        String                  @db.VarChar(32)
+  listingType String                  @db.VarChar(32)
+  document    Json                    @db.JsonB
+  sections    Json                    @default("{}") @db.JsonB
+  snapshot    Json                    @default("{}") @db.JsonB
+  documents   Json                    @default("[]") @db.JsonB
+  demo        Json?                   @db.JsonB
+  tags        String[]                @default([])
+  scanStatus  String                  @db.VarChar(32)
+  scanResults Json                    @default("[]") @db.JsonB
+  createdAt   DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime                @updatedAt @db.Timestamptz(6)
+  owner       User                    @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  project     Project                 @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  media       CommunityMedia[]
+  comments    CommunityComment[]
+  ratings     CommunityRating[]
+  saves       CommunitySavedProject[]
+  downloads   CommunityDownload[]
+
+  @@unique([ownerId, projectId])
+  @@index([updatedAt])
+}
+
+model CommunityMedia {
+  id            String                       @id @default(cuid())
+  ownerId       String
+  publicationId String?
+  listingId     String?
+  commentId     String?
+  filename      String
+  mimeType      String                       @db.VarChar(100)
+  sizeBytes     Int
+  sha256        String                       @db.VarChar(64)
+  content       Bytes
+  createdAt     DateTime                     @default(now()) @db.Timestamptz(6)
+  owner         User                         @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  publication   CommunityProjectPublication? @relation(fields: [publicationId], references: [id], onDelete: SetNull)
+  listing       CommunityListing?            @relation(fields: [listingId], references: [id], onDelete: SetNull)
+  comment       CommunityComment?            @relation(fields: [commentId], references: [id], onDelete: SetNull)
+
+  @@index([ownerId, createdAt])
+  @@index([publicationId])
+  @@index([listingId])
+  @@index([commentId])
+}
+
+model CommunityListing {
+  id          String             @id @default(cuid())
+  ownerId     String
+  title       String             @db.VarChar(100)
+  category    String             @db.VarChar(40)
+  specialty   String             @default("Inne") @db.VarChar(40)
+  description String             @db.Text
+  spans       Json               @default("[]") @db.JsonB
+  price       String             @default("") @db.VarChar(70)
+  workMode    String             @db.VarChar(20)
+  skills      String[]           @default([])
+  details     Json               @default("{}") @db.JsonB
+  attachments Json               @default("[]") @db.JsonB
+  scanStatus  String             @db.VarChar(32)
+  scanResults Json               @default("[]") @db.JsonB
+  createdAt   DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime           @updatedAt @db.Timestamptz(6)
+  owner       User               @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  comments    CommunityComment[]
+  media       CommunityMedia[]
+
+  @@index([updatedAt])
+  @@index([ownerId, createdAt])
+}
+
+model CommunityComment {
+  id            String                       @id @default(cuid())
+  authorId      String
+  publicationId String?
+  listingId     String?
+  body          String                       @db.Text
+  attachments   Json                         @default("[]") @db.JsonB
+  scanStatus    String                       @db.VarChar(32)
+  createdAt     DateTime                     @default(now()) @db.Timestamptz(6)
+  author        User                         @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  publication   CommunityProjectPublication? @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  listing       CommunityListing?            @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  media         CommunityMedia[]
+
+  @@index([publicationId, createdAt])
+  @@index([listingId, createdAt])
+  @@index([authorId, createdAt])
+}
+
+model CommunityRating {
+  publicationId String
+  userId        String
+  value         Int
+  createdAt     DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime                    @updatedAt @db.Timestamptz(6)
+  publication   CommunityProjectPublication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  user          User                        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([publicationId, userId])
+  @@index([userId])
+}
+
+model CommunitySavedProject {
+  publicationId String
+  userId        String
+  createdAt     DateTime                    @default(now()) @db.Timestamptz(6)
+  publication   CommunityProjectPublication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  user          User                        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([publicationId, userId])
+  @@index([userId, createdAt])
+}
+
+model CommunityDownload {
+  publicationId String
+  userId        String
+  createdAt     DateTime                    @default(now()) @db.Timestamptz(6)
+  publication   CommunityProjectPublication @relation(fields: [publicationId], references: [id], onDelete: Cascade)
+  user          User                        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([publicationId, userId])
+}
+
+model CommunityFollow {
+  followerId String
+  followedId String
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+  follower   User     @relation("CommunityFollower", fields: [followerId], references: [id], onDelete: Cascade)
+  followed   User     @relation("CommunityFollowed", fields: [followedId], references: [id], onDelete: Cascade)
+
+  @@id([followerId, followedId])
+  @@index([followedId])
+}
+
+model IntegrationConnection {
+  id              String                @id @default(cuid())
+  userId          String
+  provider        String
+  label           String
+  encryptedConfig String                @db.Text
+  enabled         Boolean               @default(true)
+  createdAt       DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime              @updatedAt @db.Timestamptz(6)
+  user            User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bots            BotIntegration[]
+  deliveries      IntegrationDelivery[]
+
+  @@unique([userId, provider])
+  @@index([userId, enabled])
+}
+
+model BotIntegration {
+  botId        String
+  connectionId String
+  createdAt    DateTime              @default(now()) @db.Timestamptz(6)
+  bot          Bot                   @relation(fields: [botId], references: [id], onDelete: Cascade)
+  connection   IntegrationConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@id([botId, connectionId])
+  @@index([connectionId])
+}
+
+model IntegrationDelivery {
+  id             String                @id @default(cuid())
+  connectionId   String
+  notificationId String
+  status         String
+  attempts       Int                   @default(0)
+  errorMessage   String?               @db.Text
+  deliveredAt    DateTime?             @db.Timestamptz(6)
+  createdAt      DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime              @updatedAt @db.Timestamptz(6)
+  connection     IntegrationConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  notification   Notification          @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@unique([connectionId, notificationId])
+  @@index([connectionId, status, createdAt])
+}
+
+model PushDevice {
+  id                String         @id @default(cuid())
+  userId            String
+  platform          DevicePlatform
+  encryptedFcmToken String         @db.Text
+  tokenHash         String         @unique
+  createdAt         DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(6)
+  user              User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, platform])
+}
+
+model NotificationSettings {
+  userId                       String    @id
+  enabled                      Boolean   @default(true)
+  emailEnabled                 Boolean   @default(false)
+  emailAddress                 String?
+  emailVerifiedAt              DateTime? @db.Timestamptz(6)
+  emailChallengeHash           String?
+  emailChallengeExpiresAt      DateTime? @db.Timestamptz(6)
+  discordUserId                String?   @unique
+  discordUsername              String?
+  discordGuildId               String?
+  discordChannelId             String?
+  encryptedDiscordAccessToken  String?   @db.Text
+  encryptedDiscordRefreshToken String?   @db.Text
+  discordTokenExpiresAt        DateTime? @db.Timestamptz(6)
+  telegramChatId               String?
+  telegramChatType             String?
+  telegramUsername             String?
+  channels                     Json      @default("{}") @db.JsonB
+  categories                   Json      @default("{\"critical\":true,\"warnings\":true,\"information\":true,\"reports\":true}") @db.JsonB
+  updatedAt                    DateTime  @updatedAt @db.Timestamptz(6)
+  user                         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([emailAddress])
+  @@index([telegramChatId])
+}
+
+model WebPushSubscription {
+  id                    String   @id @default(cuid())
+  userId                String
+  endpointHash          String   @unique
+  encryptedSubscription String   @db.Text
+  installedPwa          Boolean  @default(false)
+  enabled               Boolean  @default(true)
+  lastError             String?  @db.Text
+  createdAt             DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime @updatedAt @db.Timestamptz(6)
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, enabled])
+}
+
+model NotificationLinkToken {
+  id         String    @id @default(cuid())
+  userId     String
+  provider   String
+  tokenHash  String    @unique
+  expiresAt  DateTime  @db.Timestamptz(6)
+  consumedAt DateTime? @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @db.Timestamptz(6)
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, provider, expiresAt])
+}
+
+model NotificationDeliveryLog {
+  id             String       @id @default(cuid())
+  userId         String
+  notificationId String
+  channel        String
+  targetHash     String
+  status         String
+  attempts       Int          @default(0)
+  errorMessage   String?      @db.Text
+  acceptedAt     DateTime?    @db.Timestamptz(6)
+  nextAttemptAt  DateTime?    @db.Timestamptz(6)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@unique([notificationId, channel, targetHash])
+  @@index([userId, createdAt])
+  @@index([status, nextAttemptAt])
+}
+
+model AuditEvent {
+  id         String   @id @default(cuid())
+  userId     String
+  botId      String?
+  stageId    String?
+  action     String
+  targetType String
+  targetId   String
+  requestId  String?
+  details    Json?    @db.JsonB
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+  user       User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  bot        Bot?     @relation(fields: [botId], references: [id], onDelete: Restrict)
+  stage      Stage?   @relation(fields: [stageId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt])
+  @@index([targetType, targetId, createdAt])
+}
+
+model UserActivityLog {
+  id        String   @id @default(cuid())
+  userId    String
+  actorId   String
+  method    String
+  route     String
+  status    Int
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, createdAt, id])
+  @@index([createdAt])
+}
+
+model WorkspaceAssistantLog {
+  id        String   @id @default(cuid())
+  userId    String
+  requestId String   @unique
+  question  String   @db.Text
+  answer    String   @db.Text
+  source    String
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([userId, createdAt, id])
+}
+
+enum ReviewEvidenceKind {
+  MANUAL_TEST
+  PREVIEW
+}
+
+enum ReviewEvidenceResult {
+  PASSED
+  FAILED
+}
+
+enum CostCategory {
+  USAGE
+  SUBSCRIPTION
+}
+
+model ReviewEvidence {
+  id            String               @id @default(cuid())
+  pullRequestId String
+  userId        String
+  commitSha     String
+  kind          ReviewEvidenceKind
+  result        ReviewEvidenceResult
+  note          String               @db.Text
+  url           String?
+  createdAt     DateTime             @default(now()) @db.Timestamptz(6)
+  pullRequest   PullRequest          @relation(fields: [pullRequestId], references: [id], onDelete: Cascade)
+  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([pullRequestId, commitSha, kind])
+}
+
+model WorkSchedule {
+  id            String   @id @default(cuid())
+  userId        String   @unique
+  enabled       Boolean  @default(false)
+  timezone      String   @default("UTC")
+  windows       Json     @db.JsonB
+  exceptions    Json     @default("[]") @db.JsonB
+  allTeams      Boolean  @default(true)
+  teamIds       String[] @default([])
+  teamSchedules Json     @default("{}") @db.JsonB
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model CostBudget {
+  id                String   @id @default(cuid())
+  userId            String   @unique
+  monthlyLimitMinor Int
+  currency          String   @db.VarChar(3)
+  enforce           Boolean  @default(false)
+  createdAt         DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(6)
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model CostEntry {
+  id          String       @id @default(cuid())
+  userId      String
+  occurredOn  DateTime     @db.Date
+  category    CostCategory
+  amountMinor Int
+  currency    String       @db.VarChar(3)
+  description String
+  source      String
+  createdAt   DateTime     @default(now()) @db.Timestamptz(6)
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, occurredOn])
+}
+
+enum TaskRunStatus {
+  QUEUED
+  RUNNING
+  AWAITING_REVIEW
+  APPROVED
+  REJECTED
+  PUSHED
+  PR_OPENED
+  FAILED
+  CANCELLED
+}
+
+model TaskRun {
+  id              String         @id @default(cuid())
+  userId          String
+  taskId          String
+  botId           String
+  repository      String
+  defaultBranch   String
+  baseSha         String?
+  status          TaskRunStatus  @default(QUEUED)
+  stack           String?
+  summary         String?        @db.Text
+  executionPrompt String?        @db.Text
+  requestedBranch String?
+  sourceBranch    String?
+  changes         Json?          @db.JsonB
+  testsPassed     Boolean?
+  testCommand     String?
+  testOutput      String?        @db.Text
+  sessionId       String?
+  branchName      String?
+  pushedCommitSha String?
+  pullRequestUrl  String?
+  errorCode       String?
+  errorMessage    String?        @db.Text
+  cancelRequested Boolean        @default(false)
+  leaseToken      String?        @db.Uuid
+  leaseExpiresAt  DateTime?      @db.Timestamptz(6)
+  queuedAt        DateTime       @default(now()) @db.Timestamptz(6)
+  startedAt       DateTime?      @db.Timestamptz(6)
+  finishedAt      DateTime?      @db.Timestamptz(6)
+  reviewedAt      DateTime?      @db.Timestamptz(6)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(6)
+  user            User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  task            ProjectTask    @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  bot             Bot            @relation(fields: [botId], references: [id], onDelete: Restrict)
+  events          TaskRunEvent[]
+  usageEvents     TaskRunUsage[]
+
+  @@index([userId, createdAt])
+  @@index([status, queuedAt])
+  @@index([taskId, createdAt])
+}
+
+model TaskRunUsage {
+  eventId           String   @id @db.Uuid
+  runId             String
+  accountId         String
+  model             String   @db.VarChar(200)
+  agentId           String?  @db.VarChar(200)
+  inputTokens       Int?
+  outputTokens      Int?
+  cacheReadTokens   Int?
+  cacheWriteTokens  Int?
+  billingMultiplier Float?
+  occurredAt        DateTime @db.Timestamptz(6)
+  run               TaskRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, occurredAt])
+}
+
+model TaskRunEvent {
+  id        String   @id @default(cuid())
+  runId     String
+  seq       Int
+  kind      String
+  text      String   @db.Text
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  run       TaskRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, seq])
+}

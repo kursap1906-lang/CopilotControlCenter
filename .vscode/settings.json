@@ -1,0 +1,4 @@
+{
+    "cmake.sourceDirectory": "/workspaces/Aplikacja-Git/mobile/windows",
+    "terminal.integrated.cwd": "${workspaceFolder}"
+}

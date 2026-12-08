@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover unhealthy CCC staging API
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /srv/copilotcontrolcenter/app/scripts/vps-control.py health-watch
+TimeoutStartSec=300
+UMask=0077

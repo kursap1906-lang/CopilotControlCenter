@@ -1,0 +1,46 @@
+services:
+  onlyoffice-documentserver:
+    image: ${ONLYOFFICE_IMAGE:?Set ONLYOFFICE_IMAGE in .env.staging}
+    restart: unless-stopped
+    environment:
+      JWT_ENABLED: "true"
+      JWT_SECRET: ${ONLYOFFICE_JWT_SECRET:?Set ONLYOFFICE_JWT_SECRET in .env.staging}
+      JWT_HEADER: Authorization
+    volumes:
+      - onlyoffice_data:/var/www/onlyoffice/Data
+      - onlyoffice_logs:/var/log/onlyoffice
+      - onlyoffice_lib:/var/lib/onlyoffice
+      - onlyoffice_db:/var/lib/postgresql
+      - onlyoffice_rabbitmq:/var/lib/rabbitmq
+    networks:
+      onlyoffice_edge:
+        aliases:
+          - control-center-staging-onlyoffice
+      app_edge:
+        aliases:
+          - control-center-staging-onlyoffice
+    expose:
+      - "80"
+    mem_limit: 4g
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+volumes:
+  onlyoffice_data:
+  onlyoffice_logs:
+  onlyoffice_lib:
+  onlyoffice_db:
+  onlyoffice_rabbitmq:
+
+networks:
+  onlyoffice_edge:
+    name: ccc-editor-edge
+    external: true
+  app_edge:
+    name: ccc-staging-edge
+    external: true

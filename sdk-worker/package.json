@@ -1,0 +1,20 @@
+{
+  "name": "copilot-control-center-sdk-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "tsx --test src/isolation.test.ts src/metadata.test.ts src/task-run-account.test.ts src/task-run.test.ts",
+    "check": "node ../node_modules/typescript/bin/tsc --project tsconfig.json",
+    "smoke": "node src/smoke.ts",
+    "example": "node src/example.ts",
+    "metadata": "node src/metadata-worker.ts",
+    "task-runner": "node src/task-run-main.ts"
+  },
+  "dependencies": {
+    "@github/copilot-sdk": "1.0.26",
+    "zod": "4.6.7"
+  },
+  "overrides": {
+    "zod": "$zod"
+  }
+}

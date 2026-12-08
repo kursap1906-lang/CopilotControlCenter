@@ -1,0 +1,295 @@
+import 'package:flutter/material.dart';
+
+import '../../core/api.dart';
+import 'workspace_shell.dart';
+
+class SourceBotStatistics extends StatefulWidget {
+  const SourceBotStatistics({required this.api, super.key});
+
+  final ApiClient api;
+
+  @override
+  State<SourceBotStatistics> createState() => _SourceBotStatisticsState();
+}
+
+class _SourceBotStatisticsState extends State<SourceBotStatistics> {
+  Map<String, dynamic>? _data;
+  String? _error;
+  int _page = 1;
+  bool _loading = true;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final generation = ++_generation;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final result = await widget.api.request(
+        '/admin/source/statistics',
+        queryParameters: {'page': _page},
+      );
+      if (!mounted || generation != _generation) return;
+      setState(() => _data = result);
+    } on Exception catch (error) {
+      if (mounted && generation == _generation) {
+        setState(() => _error = error.toString());
+      }
+    } finally {
+      if (mounted && generation == _generation) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  String _amount(dynamic value, int known, int calls, {bool usd = false}) {
+    if (value is! num || known == 0) return 'niedostępne';
+    final amount = usd ? '\$${(value / 1000000).toStringAsFixed(6)}' : '$value';
+    return known < calls ? '$amount (niepełne: $known/$calls)' : amount;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = _data;
+    if (_loading && data == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_error != null) {
+      return WorkspacePanel(
+        title: 'Nie udało się wczytać statystyk',
+        child: Column(
+          children: [
+            Text(_error!),
+            TextButton(onPressed: _load, child: const Text('Spróbuj ponownie')),
+          ],
+        ),
+      );
+    }
+    if (data == null || data['configured'] != true) {
+      return const WorkspacePanel(
+        title: 'Statystyki botów',
+        child: Text('Najpierw skonfiguruj projekt Source w zakładce GitHub.'),
+      );
+    }
+    final bots = (data['bots'] as List).cast<Map>();
+    final tasks = (data['tasks'] as List).cast<Map>();
+    final sdkUsage = (data['sdkUsage'] as List).cast<Map>();
+    final leaderUsage = (data['leaderUsage'] as List).cast<Map>();
+    final leaderTaskUsage = (data['leaderTaskUsage'] as List).cast<Map>();
+    final accounts = (data['githubAccounts'] as List).cast<Map>();
+    final balance = data['openRouterBalance'] as Map;
+    final total = data['totalTasks'] as int;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        WorkspacePanel(
+          title: 'Dostawcy i limity',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final account in accounts) ...[
+                Text(
+                  'GitHub: ${account['login']}${account['selected'] == true ? ' · wybrane' : ''}',
+                ),
+                if ((account['sdkMetadata'] as Map?)?['quota'] is! Map ||
+                    (((account['sdkMetadata'] as Map)['quota']
+                                    as Map)['quotaSnapshots']
+                                as Map?)
+                            ?.isEmpty !=
+                        false)
+                  const Text(
+                    'Limit Copilot: niedostępny; odśwież metadane konta w kosztach.',
+                  )
+                else
+                  for (final entry
+                      in (((account['sdkMetadata'] as Map)['quota']
+                                  as Map)['quotaSnapshots']
+                              as Map)
+                          .entries)
+                    Text(
+                      '${entry.key}: wykorzystano ${(entry.value as Map)['usedRequests']} / '
+                      '${(entry.value as Map)['isUnlimitedEntitlement'] == true ? 'bez limitu' : (entry.value as Map)['entitlementRequests']}'
+                      ' · pozostało ${(entry.value as Map)['remainingPercentage']}%',
+                    ),
+                if (account['sdkMetadata'] != null)
+                  Text(
+                    'Stan odczytu: ${(account['sdkMetadata'] as Map)['status']} · ${(account['sdkMetadata'] as Map)['fetchedAt'] ?? 'brak daty'}',
+                  ),
+              ],
+              if (balance['status'] == 'AVAILABLE')
+                Text(
+                  'Saldo konta OpenRouter (wspólne dla aplikacji): \$${(balance['remainingUsd'] as num).toStringAsFixed(6)}'
+                  ' · wpłaty: \$${(balance['totalCreditsUsd'] as num).toStringAsFixed(6)}'
+                  ' · zużycie: \$${(balance['totalUsageUsd'] as num).toStringAsFixed(6)}'
+                  ' · odczyt: ${balance['fetchedAt']}',
+                )
+              else if (balance['status'] == 'ERROR')
+                Text('Saldo USD OpenRouter: błąd — ${balance['message']}')
+              else
+                const Text(
+                  'Saldo USD OpenRouter: niedostępne — nie skonfigurowano klucza zarządzającego.',
+                ),
+              const Text(
+                'Koszt USD Copilot jest niedostępny; mnożnik nie jest kwotą USD. Starsze wykonania nie mają zapisanych szczegółowych danych SDK.',
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  onPressed: _loading ? null : _load,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Odśwież'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        WorkspacePanel(
+          title: 'Statystyki botów Source',
+          child: bots.isEmpty
+              ? const Text('Brak botów w projekcie Source.')
+              : Column(
+                  children: [
+                    for (final bot in bots)
+                      ExpansionTile(
+                        title: Text('${bot['name']} · ${bot['status']}'),
+                        subtitle: Text(
+                          'Zadania: ${(bot['tasks'] as List).map((value) {
+                            final count = value as Map;
+                            return '${count['status']}: ${count['count']}';
+                          }).join(', ')}',
+                        ),
+                        children: [
+                          for (final row in leaderUsage.where(
+                            (row) => row['botId'] == bot['id'],
+                          ))
+                            ListTile(
+                              title: Text('OpenRouter · ${row['model']}'),
+                              subtitle: Text(
+                                'Wywołania: ${row['calls']} · wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
+                                ' · wyjście: ${_amount(row['outputTokens'], row['outputCalls'] as int, row['calls'] as int)}'
+                                ' · koszt zapisany: ${_amount(row['costMicros'], row['costCalls'] as int, row['calls'] as int, usd: true)}',
+                              ),
+                            ),
+                          for (final row in sdkUsage.where(
+                            (row) => row['botId'] == bot['id'],
+                          ))
+                            ListTile(
+                              title: Text('Copilot · ${row['model']}'),
+                              subtitle: Text(
+                                'Zadanie: ${row['taskId']} · agent: ${row['agentId'] ?? 'główny'}'
+                                ' · konto: ${accounts.where((account) => account['id'] == row['accountId']).map((account) => account['login']).firstOrNull ?? 'niedostępne'}'
+                                '\nWywołania: ${row['calls']} · wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
+                                ' · wyjście: ${_amount(row['outputTokens'], row['outputCalls'] as int, row['calls'] as int)}'
+                                ' · cache odczyt: ${_amount(row['cacheReadTokens'], row['cacheReadCalls'] as int, row['calls'] as int)}'
+                                ' · cache zapis: ${_amount(row['cacheWriteTokens'], row['cacheWriteCalls'] as int, row['calls'] as int)}'
+                                ' · mnożnik: ${_amount(row['billingMultiplier'], row['multiplierCalls'] as int, row['calls'] as int)}',
+                              ),
+                            ),
+                          if (!sdkUsage.any(
+                                (row) => row['botId'] == bot['id'],
+                              ) &&
+                              !leaderUsage.any(
+                                (row) => row['botId'] == bot['id'],
+                              ))
+                            const ListTile(
+                              title: Text(
+                                'Brak zapisanych danych o użyciu modeli.',
+                              ),
+                            ),
+                        ],
+                      ),
+                  ],
+                ),
+        ),
+        WorkspacePanel(
+          title: 'Zadania i wykonawcy',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (tasks.isEmpty) const Text('Brak zadań na tej stronie.'),
+              for (final task in tasks)
+                ExpansionTile(
+                  title: Text('${task['title']} · ${task['status']}'),
+                  subtitle: Text(
+                    'Przypisany bot: ${bots.where((bot) => bot['id'] == task['botId']).map((bot) => bot['name']).firstOrNull ?? 'brak'}',
+                  ),
+                  children: [
+                    for (final run in (task['runs'] as List).cast<Map>())
+                      ListTile(
+                        title: Text(
+                          '${(run['bot'] as Map)['name']} · ${run['status']}',
+                        ),
+                        subtitle: Text(
+                          'Start: ${run['startedAt'] ?? 'niedostępny'} · koniec: ${run['finishedAt'] ?? 'niedostępny'}',
+                        ),
+                      ),
+                    for (final row in sdkUsage.where(
+                      (row) => row['taskId'] == task['id'],
+                    ))
+                      ListTile(
+                        title: Text(
+                          'Copilot · ${row['model']} · agent: ${row['agentId'] ?? 'główny'}',
+                        ),
+                        subtitle: Text(
+                          'Wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
+                          ' · wyjście: ${_amount(row['outputTokens'], row['outputCalls'] as int, row['calls'] as int)}'
+                          ' · wywołania: ${row['calls']}',
+                        ),
+                      ),
+                    for (final row in leaderTaskUsage.where(
+                      (row) => row['taskId'] == task['id'],
+                    ))
+                      ListTile(
+                        title: Text(
+                          'Lider ${bots.where((bot) => bot['id'] == row['botId']).map((bot) => bot['name']).firstOrNull ?? 'niedostępny'} · ${row['model']}',
+                        ),
+                        subtitle: Text(
+                          'Wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
+                          ' · wyjście: ${_amount(row['outputTokens'], row['outputCalls'] as int, row['calls'] as int)}'
+                          ' · koszt zapisany: ${_amount(row['costMicros'], row['costCalls'] as int, row['calls'] as int, usd: true)}',
+                        ),
+                      ),
+                    if ((task['runs'] as List).isEmpty)
+                      const ListTile(
+                        title: Text('Brak zarejestrowanych uruchomień SDK.'),
+                      ),
+                  ],
+                ),
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton(
+                    onPressed: !_loading && _page > 1
+                        ? () {
+                            setState(() => _page--);
+                            _load();
+                          }
+                        : null,
+                    child: const Text('Poprzednia'),
+                  ),
+                  Text('Strona $_page · zadań: $total'),
+                  TextButton(
+                    onPressed: !_loading && _page * 25 < total
+                        ? () {
+                            setState(() => _page++);
+                            _load();
+                          }
+                        : null,
+                    child: const Text('Następna'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}

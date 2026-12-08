@@ -1,0 +1,92 @@
+# Local SDK task runner
+
+Polish GitHub authentication and application setup:
+[Konfiguracja Copilot SDK](copilot-sdk-konfiguracja.md).
+Bots belong to a project/repository, never to a GitHub account. The project's
+linked GitHub account authorizes both repository operations and SDK sessions.
+The team leader stays on OpenAI.
+
+The local runner executes `TaskRun` work in a disposable, offline Docker
+container. It saves proposed file changes for manual review; it does not push
+branches, open pull requests, or merge changes.
+After an owner approves an uncoordinated run, the API publishes the reviewed
+changes to a separate branch. Opening a pull request and merging remain separate
+actions; team-coordinated runs continue through the leader's review flow.
+
+## Start the runner
+
+Run this only on a dedicated, isolated worker host, not on the API host. The host
+needs Node.js 24, the app dependencies, Docker, the pinned sandbox image from
+`sdk-worker/src/isolation.ts`, database connectivity, and access to GitHub and
+the Copilot SDK. It also needs outbound access to any assigned external
+providers. The worker uses `sudo -n docker`; do not expose the Docker socket to
+the API container or the sandbox.
+
+1. Apply database migrations with `npm run db:migrate`.
+2. Provide the same `DATABASE_URL` and `APP_ENCRYPTION_KEY` as the API. The
+   worker decrypts the GitHub token associated with the task's project; no
+   shared Copilot token is configured on the worker. It loads `app/.env` when
+   present; existing process environment values take precedence. Keep the
+   database connection private and encrypted across hosts.
+3. Ensure the pinned image is already present on the worker host:
+
+   ```sh
+   sudo docker pull node:24-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205
+   ```
+
+4. Build the pinned runtime image on the worker host, then start the worker from `app/`:
+
+   ```sh
+   sudo docker build -f sdk-worker/Dockerfile.sandbox -t copilot-control-center-task-sandbox:runtime-v1 .
+   npm ci
+   npm --prefix sdk-worker ci
+   SDK_TASK_EXECUTION_ENABLED=true npm --prefix sdk-worker run task-runner
+   ```
+
+5. Keep the API flag `false` until the worker reports a fresh
+   `task-run:ready` heartbeat, then enable it on the API and restart it. The flag
+   defaults to `false`; the API will not queue work unless the worker version
+   and heartbeat are valid.
+
+The worker claims one task at a time. It stops accepting work when the flag is
+disabled and marks its heartbeat stale on shutdown. Monitor the process exit
+status and the runner heartbeat; task failures intentionally expose only
+generic error codes.
+
+## Prepared skill references
+
+The worker reads the selected role and skill guides from
+`src/workspace/skill-knowledge/` on the worker host and includes them with the
+task instructions. Keep this directory from the same application revision as
+the API; guide versions, source links, and SHA-256 checksums are validated
+locally. Custom templates also include the user's role/skill prompt and
+documentation snapshot. The initial context is bounded to 36 KiB to preserve
+the runner's overall prompt limit. For assigned custom components only,
+`bot_material_read` retrieves full documentation in chunks of up to 8,000
+characters or one reference image as an SDK binary result. It shares the
+existing tool-call budget and authorization checks and cannot access another
+bot's materials, arbitrary URLs or host files.
+
+New instances retain their assignment-time configuration, so editing the
+source template does not rewrite a running instance's knowledge. Legacy
+instances without a snapshot continue resolving their existing definition.
+Bot creation/editing runs a separate capped, sampled API benchmark, not web
+research. The full-material/image tool is available to the isolated SDK runner.
+
+## Bot integrations
+
+The runner registers bounded tools for Redis, S3-compatible storage, Figma,
+Context7, GitHub MCP, Sentry, Cloudflare, Node.js, Python, Flutter, Blender,
+FreeCAD, Inkscape, ImageMagick, FFmpeg, Playwright, Filesystem MCP, Security
+Skills, and Docker isolation status. Local tools execute inside the offline
+runtime image; arbitrary Docker daemon access is never exposed. The worker
+advertises a local capability only after its runtime probe succeeds. Configure
+and enable a provider in **Settings and integrations**, test it, then assign it
+to a bot. External service secrets are decrypted only in the worker process and
+are not passed to the SDK. Only explicitly assigned providers are exposed to a
+bot session.
+
+Playwright renders local HTML to a bounded screenshot; it does not run arbitrary
+browser tests. Security Skills reports a limited set of source-pattern matches
+and is not a full security audit. Flutter analysis and tests do not fetch
+dependencies; the project must already include its package configuration.

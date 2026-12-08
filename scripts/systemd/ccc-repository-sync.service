@@ -1,0 +1,12 @@
+[Unit]
+Description=Verified Copilot Control Center staging/main synchronization
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /srv/copilotcontrolcenter/tools/branch-sync.py
+TimeoutStartSec=7200
+UMask=0077
+StandardOutput=journal
+StandardError=journal

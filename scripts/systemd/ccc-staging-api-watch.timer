@@ -1,0 +1,10 @@
+[Unit]
+Description=Check CCC staging API health every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+Unit=ccc-staging-api-watch.service
+
+[Install]
+WantedBy=timers.target
