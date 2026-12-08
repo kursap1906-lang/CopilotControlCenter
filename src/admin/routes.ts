@@ -170,8 +170,11 @@ export function registerAdminRoutes(app: FastifyInstance, {
   app.get('/api/admin/source/statistics', async (request, reply) => {
     const userId = await requireAdmin(request, false);
     reply.header('Cache-Control', 'no-store');
-    const { page } = parseRequest(z.object({
+    const { page, runsPage, leaderPage, days } = parseRequest(z.object({
       page: z.coerce.number().int().min(1).max(10000).default(1),
+      runsPage: z.coerce.number().int().min(1).max(10000).default(1),
+      leaderPage: z.coerce.number().int().min(1).max(10000).default(1),
+      days: z.coerce.number().pipe(z.union([z.literal(0), z.literal(7), z.literal(30), z.literal(90)])).default(30),
     }).strict(), request.query);
     const source = await prisma.sourceWorkspace.findUnique({
       where: { adminUserId: userId },
@@ -185,6 +188,15 @@ export function registerAdminRoutes(app: FastifyInstance, {
     if (!source) return { configured: false };
     const projectId = source.projectId;
     const taskWhere = { userId, projectId, isStart: false };
+    const since = days === 0 ? null : new Date(Date.now() - days * 86400000);
+    const runWhere = {
+      userId, task: taskWhere,
+      ...(since ? { OR: [{ createdAt: { gte: since } }, { usageEvents: { some: { occurredAt: { gte: since } } } }] } : {}),
+    };
+    const leaderWhere = {
+      userId, projectId, kind: 'TEAM_COORDINATION' as const,
+      ...(since ? { createdAt: { gte: since } } : {}),
+    };
     const balance = async () => {
       if (!openRouterManagementKey) return { status: 'NOT_CONFIGURED' as const };
       let response: Response;
@@ -219,7 +231,8 @@ export function registerAdminRoutes(app: FastifyInstance, {
         fetchedAt: new Date().toISOString(),
       };
     };
-    const [bots, tasks, totalTasks, taskCounts, sdkUsage, leaderUsage, leaderTaskUsage, openRouterBalance] = await Promise.all([
+    const [bots, tasks, totalTasks, taskCounts, sdkUsage, leaderUsage, leaderTaskUsage, openRouterBalance,
+      runs, totalRuns, leaderCalls, totalLeaderCalls, sdkDaily, leaderDaily, runMetrics, retryCounts] = await Promise.all([
       prisma.bot.findMany({
         where: { userId, projectId },
         select: { id: true, name: true, status: true },
@@ -232,7 +245,7 @@ export function registerAdminRoutes(app: FastifyInstance, {
         select: {
           id: true, title: true, status: true, botId: true, milestoneId: true,
           runs: {
-            where: { userId },
+            where: runWhere, take: 5,
             select: {
               id: true, status: true, startedAt: true, finishedAt: true,
               bot: { select: { id: true, name: true } },
@@ -266,6 +279,7 @@ export function registerAdminRoutes(app: FastifyInstance, {
         JOIN "ProjectTask" t ON t."id" = r."taskId"
         WHERE r."userId" = ${userId} AND t."userId" = ${userId}
           AND t."projectId" = ${projectId} AND NOT t."isStart"
+          AND (${since}::timestamptz IS NULL OR u."occurredAt" >= ${since}::timestamptz)
         GROUP BY r."botId", r."taskId", u."accountId", u."model", u."agentId"
       `,
       prisma.$queryRaw<{
@@ -286,6 +300,7 @@ export function registerAdminRoutes(app: FastifyInstance, {
           AND e."teamId" = a."teamId"
         WHERE a."userId" = ${userId} AND a."projectId" = ${projectId}
           AND a."kind" = 'TEAM_COORDINATION'
+          AND (${since}::timestamptz IS NULL OR a."createdAt" >= ${since}::timestamptz)
         GROUP BY e."data"->>'leaderBotId', a."model"
       `,
       prisma.$queryRaw<{
@@ -306,10 +321,107 @@ export function registerAdminRoutes(app: FastifyInstance, {
         JOIN "ProjectTask" t ON t."id" = item->>'taskId'
         WHERE a."userId" = ${userId} AND a."projectId" = ${projectId} AND a."kind" = 'TEAM_COORDINATION'
           AND t."userId" = ${userId} AND t."projectId" = ${projectId}
+          AND (${since}::timestamptz IS NULL OR a."createdAt" >= ${since}::timestamptz)
         GROUP BY e."data"->>'leaderBotId', t."id", a."model"
       `,
       balance(),
+      prisma.taskRun.findMany({
+        where: runWhere, skip: (runsPage - 1) * 25, take: 25,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true, status: true, createdAt: true, queuedAt: true, startedAt: true, finishedAt: true,
+          reviewedAt: true, testsPassed: true, testCommand: true, summary: true, errorCode: true,
+          branchName: true, pushedCommitSha: true, pullRequestUrl: true,
+          task: { select: { id: true, title: true } }, bot: { select: { id: true, name: true } },
+        },
+      }),
+      prisma.taskRun.count({ where: runWhere }),
+      prisma.aiAnalysis.findMany({
+        where: leaderWhere, skip: (leaderPage - 1) * 25, take: 25,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true, status: true, model: true, createdAt: true, providerStartedAt: true,
+          finishedAt: true, inputTokens: true, outputTokens: true, cachedTokens: true,
+          estimatedCostMicros: true, errorCode: true, inputContext: true,
+        },
+      }),
+      prisma.aiAnalysis.count({ where: leaderWhere }),
+      prisma.$queryRaw<{
+        date: string; calls: number; inputTokens: bigint | null; outputTokens: bigint | null;
+        cacheReadTokens: bigint | null; cacheWriteTokens: bigint | null;
+        inputCalls: number; outputCalls: number; cacheReadCalls: number; cacheWriteCalls: number;
+      }[]>`
+        SELECT to_char(u."occurredAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
+          COUNT(*)::integer AS calls, SUM(u."inputTokens") AS "inputTokens",
+          SUM(u."outputTokens") AS "outputTokens", SUM(u."cacheReadTokens") AS "cacheReadTokens",
+          SUM(u."cacheWriteTokens") AS "cacheWriteTokens",
+          COUNT(u."inputTokens")::integer AS "inputCalls", COUNT(u."outputTokens")::integer AS "outputCalls",
+          COUNT(u."cacheReadTokens")::integer AS "cacheReadCalls", COUNT(u."cacheWriteTokens")::integer AS "cacheWriteCalls"
+        FROM "TaskRunUsage" u JOIN "TaskRun" r ON r.id = u."runId"
+        JOIN "ProjectTask" t ON t.id = r."taskId"
+        WHERE r."userId" = ${userId} AND t."userId" = ${userId} AND t."projectId" = ${projectId} AND NOT t."isStart"
+          AND (${since}::timestamptz IS NULL OR u."occurredAt" >= ${since}::timestamptz)
+        GROUP BY 1 ORDER BY 1
+      `,
+      prisma.$queryRaw<{
+        date: string; calls: number; inputTokens: bigint | null; outputTokens: bigint | null;
+        cachedTokens: bigint | null; costMicros: bigint | null; inputCalls: number; outputCalls: number; costCalls: number;
+      }[]>`
+        SELECT to_char(a."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
+          COUNT(*)::integer AS calls, SUM(a."inputTokens") AS "inputTokens", SUM(a."outputTokens") AS "outputTokens",
+          SUM(a."cachedTokens") AS "cachedTokens", SUM(a."estimatedCostMicros") AS "costMicros",
+          COUNT(a."inputTokens")::integer AS "inputCalls", COUNT(a."outputTokens")::integer AS "outputCalls",
+          COUNT(a."estimatedCostMicros")::integer AS "costCalls"
+        FROM "AiAnalysis" a WHERE a."userId" = ${userId} AND a."projectId" = ${projectId}
+          AND a.kind = 'TEAM_COORDINATION'
+          AND (${since}::timestamptz IS NULL OR a."createdAt" >= ${since}::timestamptz)
+        GROUP BY 1 ORDER BY 1
+      `,
+      prisma.$queryRaw<{
+        date: string; botId: string; status: string; count: number;
+        durationSamples: number; durationSeconds: number | null;
+      }[]>`
+        SELECT to_char(r."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
+          r."botId", r.status::text, COUNT(*)::integer AS count,
+          COUNT(*) FILTER (WHERE r."finishedAt" >= r."startedAt")::integer AS "durationSamples",
+          SUM(CASE WHEN r."finishedAt" >= r."startedAt"
+            THEN EXTRACT(EPOCH FROM (r."finishedAt" - r."startedAt")) END)::float8 AS "durationSeconds"
+        FROM "TaskRun" r JOIN "ProjectTask" t ON t.id = r."taskId"
+        WHERE r."userId" = ${userId} AND t."userId" = ${userId} AND t."projectId" = ${projectId} AND NOT t."isStart"
+          AND (${since}::timestamptz IS NULL OR r."createdAt" >= ${since}::timestamptz
+            OR EXISTS (SELECT 1 FROM "TaskRunUsage" u WHERE u."runId" = r.id AND u."occurredAt" >= ${since}::timestamptz))
+        GROUP BY 1, r."botId", r.status ORDER BY 1, r."botId", r.status
+      `,
+      prisma.$queryRaw<{ tasksRetried: number; additionalRuns: bigint }[]>`
+        SELECT COUNT(*) FILTER (WHERE attempts > 1)::integer AS "tasksRetried",
+          COALESCE(SUM(GREATEST(attempts - 1, 0)), 0)::bigint AS "additionalRuns"
+        FROM (SELECT COUNT(*)::integer AS attempts FROM "TaskRun" r
+          JOIN "ProjectTask" t ON t.id = r."taskId"
+          WHERE r."userId" = ${userId} AND t."userId" = ${userId} AND t."projectId" = ${projectId} AND NOT t."isStart"
+            AND (${since}::timestamptz IS NULL OR r."createdAt" >= ${since}::timestamptz
+              OR EXISTS (SELECT 1 FROM "TaskRunUsage" u WHERE u."runId" = r.id AND u."occurredAt" >= ${since}::timestamptz))
+          GROUP BY r."taskId") attempts
+      `,
     ]);
+    const runUsage = await prisma.taskRunUsage.groupBy({
+      by: ['runId', 'model', 'agentId', 'accountId'],
+      where: { runId: { in: runs.map(run => run.id) }, ...(since ? { occurredAt: { gte: since } } : {}) },
+      _sum: { inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, billingMultiplier: true },
+      _count: { _all: true, inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, billingMultiplier: true },
+    });
+    const callContext = z.object({ executionId: z.string().optional(), taskKey: z.string().optional() });
+    const contexts = leaderCalls.map(call => callContext.safeParse(call.inputContext));
+    const executions = await prisma.teamExecution.findMany({
+      where: {
+        id: { in: contexts.flatMap(context => context.success && context.data.executionId ? [context.data.executionId] : []) },
+        team: { userId, projectId },
+      },
+      select: { id: true, data: true },
+    });
+    const executionContext = z.object({
+      leaderBotId: z.string().optional(),
+      items: z.array(z.object({ key: z.string(), taskId: z.string().optional() })).optional(),
+    });
     const accounts = await prisma.gitHubAccount.findMany({
       where: {
         userId,
@@ -326,6 +438,39 @@ export function registerAdminRoutes(app: FastifyInstance, {
     };
     return {
       configured: true,
+      days, since: since?.toISOString() ?? null, generatedAt: new Date().toISOString(),
+      taskCounts: taskCounts.map(row => ({ botId: row.botId, status: row.status, count: row._count })),
+      runsPage, totalRuns, runs, runUsage: runUsage.map(row => ({
+        runId: row.runId, model: row.model, agentId: row.agentId, accountId: row.accountId,
+        ...row._sum, calls: row._count._all, inputCalls: row._count.inputTokens,
+        outputCalls: row._count.outputTokens, cacheReadCalls: row._count.cacheReadTokens,
+        cacheWriteCalls: row._count.cacheWriteTokens, multiplierCalls: row._count.billingMultiplier,
+      })),
+      leaderPage, leaderCalls: leaderCalls.map((call, index) => {
+        const { inputContext, ...entry } = call;
+        const context = contexts[index]!;
+        const execution = context.success
+          ? executions.find(row => row.id === context.data.executionId) : undefined;
+        const metadata = executionContext.safeParse(execution?.data);
+        return {
+          ...entry, botId: metadata.success ? metadata.data.leaderBotId ?? null : null,
+          taskId: metadata.success && context.success
+            ? metadata.data.items?.find(item => item.key === context.data.taskKey)?.taskId ?? null : null,
+          executionId: context.success ? context.data.executionId ?? null : null,
+        };
+      }), totalLeaderCalls, runMetrics,
+      retries: {
+        tasksRetried: retryCounts[0]!.tasksRetried,
+        additionalRuns: numberOrNull(retryCounts[0]!.additionalRuns),
+      },
+      sdkDaily: sdkDaily.map(row => ({ ...row,
+        inputTokens: numberOrNull(row.inputTokens), outputTokens: numberOrNull(row.outputTokens),
+        cacheReadTokens: numberOrNull(row.cacheReadTokens), cacheWriteTokens: numberOrNull(row.cacheWriteTokens),
+      })),
+      leaderDaily: leaderDaily.map(row => ({ ...row,
+        inputTokens: numberOrNull(row.inputTokens), outputTokens: numberOrNull(row.outputTokens),
+        cachedTokens: numberOrNull(row.cachedTokens), costMicros: numberOrNull(row.costMicros),
+      })),
       page, pageSize: 25, totalTasks,
       bots: bots.map(bot => ({
         ...bot,

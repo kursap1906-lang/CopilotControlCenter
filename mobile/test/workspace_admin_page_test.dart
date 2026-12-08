@@ -1,5 +1,6 @@
 import 'package:copilot_control_center/src/core/api.dart';
 import 'package:copilot_control_center/src/features/workspace/workspace_admin_page.dart';
+import 'package:copilot_control_center/src/features/workspace/source_bot_statistics.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -8,6 +9,7 @@ class _AdminApi extends ApiClient {
   bool scanEnabled = true;
   static const accountId = 'caaaaaaaaaaaaaaaaaaaaaaaaa';
   Map<String, dynamic>? sourceConfig;
+  final statisticsQueries = <Map<String, dynamic>>[];
 
   Map<String, dynamic> get _account => {
     'id': accountId,
@@ -67,10 +69,40 @@ class _AdminApi extends ApiClient {
       return {'source': sourceConfig};
     }
     if (path == '/admin/source/statistics') {
+      statisticsQueries.add({...?queryParameters});
       return {
         'configured': true,
         'page': 1,
         'totalTasks': 1,
+        'totalRuns': 26,
+        'totalLeaderCalls': 0,
+        'sdkDaily': [
+          {
+            'date': '2026-12-07',
+            'calls': 2,
+            'inputTokens': 100,
+            'outputTokens': 50,
+            'cacheReadTokens': null,
+            'cacheWriteTokens': null,
+            'inputCalls': 1,
+            'outputCalls': 2,
+          },
+        ],
+        'leaderDaily': <Object>[],
+        'taskCounts': [
+          {'botId': 'bot1', 'status': 'COMPLETED', 'count': 1},
+        ],
+        'runMetrics': [
+          {
+            'date': '2026-12-07',
+            'botId': 'bot1',
+            'status': 'PR_OPENED',
+            'count': 1,
+            'durationSamples': 1,
+            'durationSeconds': 12.5,
+          },
+        ],
+        'retries': {'tasksRetried': 0, 'additionalRuns': 0},
         'github': {'login': 'source-user', 'sdkMetadata': null},
         'githubAccounts': [
           {
@@ -295,6 +327,7 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Dostawcy i limity'), findsOneWidget);
     expect(find.text('Bot Source · IDLE'), findsOneWidget);
+    await tester.ensureVisible(find.text('Bot Source · IDLE'));
     await tester.tap(find.text('Bot Source · IDLE'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -305,6 +338,51 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'Source charts support narrow screens, period filters and independent run pagination',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final api = _AdminApi();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(child: SourceBotStatistics(api: api)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Tokeny Copilot SDK w czasie'), findsOneWidget);
+      expect(
+        find.text('Zapisany koszt OpenRouter według modelu'),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Średni czas wykonania SDK według bota'),
+        findsOneWidget,
+      );
+      expect(find.text('Pozostały limit kont GitHub'), findsOneWidget);
+      await tester.tap(find.text('7 dni'));
+      await tester.pumpAndSettle();
+      expect(api.statisticsQueries.last['days'], 7);
+      final next = find.widgetWithText(TextButton, 'Następne wykonania').first;
+      await tester.ensureVisible(next);
+      await tester.tap(next);
+      await tester.pumpAndSettle();
+      expect(api.statisticsQueries.last['runsPage'], 2);
+      expect(api.statisticsQueries.last['leaderPage'], 1);
+      await tester.ensureVisible(find.text('Cała historia'));
+      await tester.tap(find.text('Cała historia'));
+      await tester.pumpAndSettle();
+      expect(api.statisticsQueries.last['days'], 0);
+      expect(api.statisticsQueries.last['runsPage'], 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('admin confirms disabling antivirus and can reenable it', (
     tester,

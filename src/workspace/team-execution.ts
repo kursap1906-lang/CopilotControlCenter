@@ -58,6 +58,7 @@ import {
   sourceCanvasCommentsSchema,
   validateSourceTaskGraph,
   sourceGraphStages,
+  ensureSourceTaskGraph,
   sourceStageFields,
   updateSourceStage,
   assertSourceStageExecution,
@@ -2298,7 +2299,63 @@ export function registerTeamExecution(
     };
   });
   app.get("/api/workspace/teams/:id/roadmap", async (request) => {
-    const team = await owned(request, false);
+    let team = await owned(request, false);
+    const source = team.projectId && await prisma.sourceWorkspace.findUnique({
+      where: { projectId: team.projectId }, select: { id: true },
+    });
+    if (source) {
+      const repaired = await prisma.$transaction(async tx => {
+        await lockActiveTeam(tx, team.id);
+        const current = await tx.team.findUniqueOrThrow({ where: { id: team.id } });
+        const previous = roadmapSchema.parse(current.roadmap);
+        const legacy = sourceGraphStages(previous).length === 0;
+        const roadmap = legacy ? ensureSourceTaskGraph(previous) : previous;
+        const stages = sourceGraphStages(roadmap);
+        const starts = await tx.projectTask.findMany({
+          where: { teamId: team.id, userId: team.userId, isStart: true },
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        });
+        if (!legacy && starts.some(start => stages.some(stage => stage.id === start.milestoneId))) return false;
+        await assertTeamNotCoordinated(tx, team.id);
+        const stage = stages[0]!;
+        const data = {
+          milestoneId: stage.id, title: `Start ${stage.title}`,
+          description: stage.description, isStart: true, status: "COMPLETED" as const,
+          inputs: [], outputs: ["Start"], canvasPosition: { x: 80, y: 120 },
+        };
+        const start = starts[0]
+          ? await tx.projectTask.update({ where: { id: starts[0].id }, data })
+          : await tx.projectTask.create({ data: {
+              ...data, userId: team.userId, projectId: team.projectId!, teamId: team.id,
+            } });
+        if (legacy) {
+          await tx.projectTask.updateMany({
+            where: { teamId: team.id, userId: team.userId }, data: { milestoneId: stage.id },
+          });
+        }
+        const roots = await tx.projectTask.findMany({
+          where: { teamId: team.id, userId: team.userId, milestoneId: stage.id, isStart: false, prerequisites: { none: {} } },
+          select: { id: true, inputs: true },
+        });
+        for (const root of roots) {
+          if (!root.inputs.length) await tx.projectTask.update({
+            where: { id: root.id }, data: { inputs: ["Wejście"] },
+          });
+          await tx.taskDependency.create({ data: {
+            taskId: root.id, dependsOnTaskId: start.id, outputPort: "Start", inputPort: root.inputs[0] ?? "Wejście",
+          } });
+        }
+        await tx.team.update({ where: { id: team.id }, data: {
+          roadmap, updatedAt: new Date(Math.max(Date.now(), current.updatedAt.getTime() + 1)),
+        } });
+        await tx.auditEvent.create({ data: {
+          userId: team.userId, action: "SOURCE_DEFAULT_START_RESTORED",
+          targetType: "ProjectTask", targetId: start.id,
+        } });
+        return true;
+      });
+      if (repaired) team = await loadTeam(team.id, team.userId);
+    }
     const runs = await prisma.teamExecution.findMany({
       where: { teamId: team.id },
       orderBy: { createdAt: "desc" },
@@ -2315,10 +2372,6 @@ export function registerTeamExecution(
       },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       take: 1001,
-    });
-    const source = team.projectId && await prisma.sourceWorkspace.findUnique({
-      where: { projectId: team.projectId },
-      select: { id: true },
     });
     const graphStages = source ? sourceGraphStages(roadmap) : [];
     const graphStageIds = new Set(graphStages.map(stage => stage.id));

@@ -1374,12 +1374,13 @@ class _ProjectTeamWorkspaceState extends State<_ProjectTeamWorkspace> {
               selected: _tab == 1,
               onSelected: (_) => setState(() => _tab = 1),
             ),
-            ChoiceChip(
-              avatar: const Icon(Icons.picture_as_pdf_outlined, size: 18),
-              label: const Text('Dokumenty'),
-              selected: _tab == 2,
-              onSelected: (_) => setState(() => _tab = 2),
-            ),
+            if (widget.allowAiRoadmapGeneration)
+              ChoiceChip(
+                avatar: const Icon(Icons.picture_as_pdf_outlined, size: 18),
+                label: const Text('Dokumenty'),
+                selected: _tab == 2,
+                onSelected: (_) => setState(() => _tab = 2),
+              ),
             ChoiceChip(
               label: const Text('Współpraca'),
               selected: _tab == 3,

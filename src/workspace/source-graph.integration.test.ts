@@ -52,6 +52,38 @@ test('Source stages, graph membership and comments persist transactionally', asy
   }, false);
   context.after(async () => { await app.close(); await prisma.$disconnect(); });
   const path = `/api/workspace/teams/${team.id}`;
+  await test('Source restores a persistent editable Start for legacy and empty graphs', async () => {
+    for (const legacy of [true, false]) {
+      const empty = await prisma.team.create({ data: {
+        userId: user.id, projectId: project.id, name: `Default Start ${legacy} ${user.id}`,
+        roadmap: legacy ? [] : [...requiredProjectRoadmap, sourceTaskGraphMilestone],
+      } });
+      const root = await prisma.projectTask.create({ data: {
+        userId: user.id, projectId: project.id, teamId: empty.id, title: 'Legacy task',
+        milestoneId: legacy ? null : 'task-graph',
+      } });
+      const url = `/api/workspace/teams/${empty.id}/roadmap`;
+      const first = await app.inject({ url });
+      assert.equal(first.statusCode, 200, first.body);
+      const graph = first.json();
+      const starts = graph.sourceGraphTasks.filter((row: { isStart: boolean }) => row.isStart);
+      assert.equal(starts.length, 1);
+      assert.equal(starts[0].title, 'Start Etap 1');
+      const repeated = (await app.inject({ url })).json();
+      assert.equal(repeated.version, graph.version);
+      assert.equal(repeated.sourceGraphTasks.filter((row: { isStart: boolean }) => row.isStart).length, 1);
+      const preserved = repeated.sourceGraphTasks.find((row: { id: string }) => row.id === root.id);
+      assert.equal(preserved.prerequisites[0].dependsOnTaskId, starts[0].id);
+      assert.ok(preserved.inputs.includes(preserved.prerequisites[0].inputPort));
+      const renamed = await app.inject({
+        method: 'PATCH', url: `/api/workspace/teams/${empty.id}/source-stages/task-graph`,
+        payload: { version: graph.version, title: 'Początek', description: 'Edytowalny etap', number: 1, color: '#49B879' },
+      });
+      assert.equal(renamed.statusCode, 200, renamed.body);
+      assert.equal((await app.inject({ url })).json().sourceGraphTasks.find(
+        (row: { isStart: boolean }) => row.isStart).title, 'Start Początek');
+    }
+  });
   const get = async () => {
     const response = await app.inject({ method: 'GET', url: `${path}/roadmap` });
     assert.equal(response.statusCode, 200, response.body);

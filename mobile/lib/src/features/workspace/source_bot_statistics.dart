@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/api.dart';
 import 'workspace_shell.dart';
+import 'source_statistics_charts.dart';
 
 class SourceBotStatistics extends StatefulWidget {
   const SourceBotStatistics({required this.api, super.key});
@@ -16,6 +17,9 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
   Map<String, dynamic>? _data;
   String? _error;
   int _page = 1;
+  int _runsPage = 1;
+  int _leaderPage = 1;
+  int _days = 30;
   bool _loading = true;
   int _generation = 0;
 
@@ -34,7 +38,12 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
     try {
       final result = await widget.api.request(
         '/admin/source/statistics',
-        queryParameters: {'page': _page},
+        queryParameters: {
+          'page': _page,
+          'runsPage': _runsPage,
+          'leaderPage': _leaderPage,
+          'days': _days,
+        },
       );
       if (!mounted || generation != _generation) return;
       setState(() => _data = result);
@@ -53,6 +62,16 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
     if (value is! num || known == 0) return 'niedostępne';
     final amount = usd ? '\$${(value / 1000000).toStringAsFixed(6)}' : '$value';
     return known < calls ? '$amount (niepełne: $known/$calls)' : amount;
+  }
+
+  String _elapsed(dynamic start, dynamic end) {
+    if (start is! String || end is! String) return 'brak danych';
+    final milliseconds = DateTime.parse(end)
+        .difference(DateTime.parse(start))
+        .inMilliseconds;
+    return milliseconds < 0
+        ? 'nieprawidłowe daty'
+        : '${(milliseconds / 1000).toStringAsFixed(3)} s';
   }
 
   @override
@@ -89,6 +108,44 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        WorkspacePanel(
+          title: 'Zakres statystyk',
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final period in const {
+                7: '7 dni',
+                30: '30 dni',
+                90: '90 dni',
+                0: 'Cała historia',
+              }.entries)
+                ChoiceChip(
+                  label: Text(period.value),
+                  selected: _days == period.key,
+                  onSelected: _loading
+                      ? null
+                      : (_) {
+                          setState(() {
+                            _days = period.key;
+                            _page = 1;
+                            _runsPage = 1;
+                            _leaderPage = 1;
+                          });
+                          _load();
+                        },
+                ),
+              if (_loading)
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              Text('Odczyt: ${data['generatedAt'] ?? 'brak daty'}'),
+            ],
+          ),
+        ),
+        SourceStatisticsCharts(data: data),
         WorkspacePanel(
           title: 'Dostawcy i limity',
           child: Column(
@@ -213,6 +270,9 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              const Text(
+                'Przy tasku pokazujemy ostatnich 5 prób w zakresie. Pełna historia jest w sekcji „Każde uruchomienie Copilot SDK”.',
+              ),
               if (tasks.isEmpty) const Text('Brak zadań na tej stronie.'),
               for (final task in tasks)
                 ExpansionTile(
@@ -289,7 +349,137 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
             ],
           ),
         ),
+        WorkspacePanel(
+          title: 'Każde uruchomienie Copilot SDK',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Każda próba ma osobny identyfikator. Dane modeli i agentów dotyczą wybranego okresu.',
+              ),
+              for (final run in (data['runs'] as List? ?? const []).cast<Map>())
+                ExpansionTile(
+                  title: Text(
+                    '${(run['task'] as Map)['title']} · ${(run['bot'] as Map)['name']} · ${run['status']}',
+                  ),
+                  subtitle: Text('ID: ${run['id']}'),
+                  children: [
+                    SelectableText(
+                      'Utworzono: ${run['createdAt']}\n'
+                      'Kolejka: ${run['queuedAt']}\nStart: ${run['startedAt'] ?? 'brak danych'}\n'
+                      'Oczekiwanie w kolejce: ${_elapsed(run['queuedAt'], run['startedAt'])}\n'
+                      'Czas wykonania: ${_elapsed(run['startedAt'], run['finishedAt'])}\n'
+                      'Koniec: ${run['finishedAt'] ?? 'brak danych'}\n'
+                      'Przegląd: ${run['reviewedAt'] ?? 'brak danych'}\n'
+                      'Testy: ${run['testsPassed'] == null
+                          ? 'brak zapisanego wyniku'
+                          : run['testsPassed'] == true
+                          ? 'zaliczone'
+                          : 'niezaliczone'}\n'
+                      'Polecenie testów: ${run['testCommand'] ?? 'brak danych'}\n'
+                      'Gałąź: ${run['branchName'] ?? 'brak danych'}\n'
+                      'Commit: ${run['pushedCommitSha'] ?? 'brak danych'}\n'
+                      'PR: ${run['pullRequestUrl'] ?? 'brak danych'}\n'
+                      'Kod błędu: ${run['errorCode'] ?? 'brak zapisanego błędu'}\n'
+                      'Podsumowanie: ${run['summary'] ?? 'brak danych'}',
+                    ),
+                    for (final usage
+                        in (data['runUsage'] as List? ?? const [])
+                            .cast<Map>()
+                            .where((row) => row['runId'] == run['id']))
+                      ListTile(
+                        title: Text(
+                          '${usage['model']} · agent: ${usage['agentId'] ?? 'niepodany / sesja główna'}',
+                        ),
+                        subtitle: Text(
+                          'Konto: ${accounts.where((account) => account['id'] == usage['accountId']).map((account) => account['login']).firstOrNull ?? usage['accountId']}'
+                          '\nZdarzenia: ${usage['calls']}'
+                          ' · wejście: ${_amount(usage['inputTokens'], usage['inputCalls'] as int, usage['calls'] as int)}'
+                          ' · wyjście: ${_amount(usage['outputTokens'], usage['outputCalls'] as int, usage['calls'] as int)}'
+                          '\nCache odczyt: ${_amount(usage['cacheReadTokens'], usage['cacheReadCalls'] as int, usage['calls'] as int)}'
+                          ' · zapis: ${_amount(usage['cacheWriteTokens'], usage['cacheWriteCalls'] as int, usage['calls'] as int)}'
+                          '\nMnożnik (nie USD): ${_amount(usage['billingMultiplier'], usage['multiplierCalls'] as int, usage['calls'] as int)}',
+                        ),
+                      ),
+                    if (!(data['runUsage'] as List? ?? const [])
+                        .cast<Map>()
+                        .any((row) => row['runId'] == run['id']))
+                      const Text(
+                        'Brak telemetrii SDK w tym zakresie; nie oznacza to zerowego użycia.',
+                      ),
+                  ],
+                ),
+              _pagination(
+                current: _runsPage,
+                total: data['totalRuns'] as int? ?? 0,
+                change: (page) {
+                  setState(() => _runsPage = page);
+                  _load();
+                },
+              ),
+            ],
+          ),
+        ),
+        WorkspacePanel(
+          title: 'Każde wywołanie lidera OpenRouter',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final call
+                  in (data['leaderCalls'] as List? ?? const []).cast<Map>())
+                ExpansionTile(
+                  title: Text('${call['model']} · ${call['status']}'),
+                  subtitle: Text('ID: ${call['id']}'),
+                  children: [
+                    SelectableText(
+                      'Bot: ${bots.where((bot) => bot['id'] == call['botId']).map((bot) => bot['name']).firstOrNull ?? call['botId'] ?? 'brak danych'}\n'
+                      'Task: ${call['taskId'] ?? 'wywołanie bez przypisanego taska'}\n'
+                      'Koordynacja: ${call['executionId'] ?? 'brak danych'}\n'
+                      'Utworzono: ${call['createdAt']}\n'
+                      'Start dostawcy: ${call['providerStartedAt'] ?? 'brak danych'}\n'
+                      'Czas wykonania: ${_elapsed(call['providerStartedAt'], call['finishedAt'])}\n'
+                      'Koniec: ${call['finishedAt'] ?? 'brak danych'}\n'
+                      'Wejście: ${call['inputTokens'] ?? 'brak danych'}\n'
+                      'Wyjście: ${call['outputTokens'] ?? 'brak danych'}\n'
+                      'Cache: ${call['cachedTokens'] ?? 'brak danych'}\n'
+                      'Koszt zapisany USD: ${call['estimatedCostMicros'] is num ? '\$${((call['estimatedCostMicros'] as num) / 1000000).toStringAsFixed(6)}' : 'brak danych'}\n'
+                      'Kod błędu: ${call['errorCode'] ?? 'brak zapisanego błędu'}',
+                    ),
+                  ],
+                ),
+              _pagination(
+                current: _leaderPage,
+                total: data['totalLeaderCalls'] as int? ?? 0,
+                change: (page) {
+                  setState(() => _leaderPage = page);
+                  _load();
+                },
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
+
+  Widget _pagination({
+    required int current,
+    required int total,
+    required ValueChanged<int> change,
+  }) => Wrap(
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      TextButton(
+        onPressed: !_loading && current > 1 ? () => change(current - 1) : null,
+        child: const Text('Poprzednie wykonania'),
+      ),
+      Text('Strona $current · wykonań: $total'),
+      TextButton(
+        onPressed: !_loading && current * 25 < total
+            ? () => change(current + 1)
+            : null,
+        child: const Text('Następne wykonania'),
+      ),
+    ],
+  );
 }

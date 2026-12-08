@@ -33,6 +33,8 @@ test('Source statistics isolate the admin project and retain missing usage value
   } });
   const run = await prisma.taskRun.create({ data: {
     userId: admin.id, taskId: task.id, botId: bot.id, repository: 'fixture/repo', defaultBranch: 'main',
+    status: 'FAILED', startedAt: new Date(Date.now() - 10000), finishedAt: new Date(),
+    errorCode: 'FIXTURE_FAILURE',
   } });
   const otherRun = await prisma.taskRun.create({ data: {
     userId: admin.id, taskId: otherTask.id, botId: unrelatedBot.id, repository: 'fixture/repo', defaultBranch: 'main',
@@ -77,7 +79,50 @@ test('Source statistics isolate the admin project and retain missing usage value
   assert.equal(data.leaderUsage[0].costMicros, 25000);
   assert.equal(data.leaderTaskUsage[0].taskId, task.id);
   assert.equal(data.leaderTaskUsage[0].costMicros, 25000);
+  assert.equal(data.sdkDaily[0].inputTokens, 100);
+  assert.equal(data.sdkDaily[0].inputCalls, 1);
+  assert.equal(data.sdkDaily[0].calls, 2);
+  assert.equal(data.sdkDaily[0].cacheReadTokens, null);
+  assert.equal(data.leaderDaily[0].costMicros, 25000);
+  assert.equal(data.runUsage[0].runId, run.id);
+  assert.equal(data.runUsage[0].inputCalls, 1);
+  assert.equal(data.runUsage[0].calls, 2);
+  assert.equal(data.runs[0].errorCode, 'FIXTURE_FAILURE');
+  assert.equal(data.runMetrics[0].count, 1);
+  assert.equal(data.runMetrics[0].durationSamples, 1);
+  assert.ok(data.runMetrics[0].durationSeconds >= 10);
+  assert.equal(data.leaderCalls[0].botId, bot.id);
+  assert.equal(data.leaderCalls[0].taskId, task.id);
+  assert.equal(data.totalLeaderCalls, 1);
+  assert.ok(!response.body.includes('inputContext'));
   assert.deepEqual(data.openRouterBalance, { status: 'NOT_CONFIGURED' });
+
+  const oldRun = await prisma.taskRun.create({ data: {
+    userId: admin.id, taskId: task.id, botId: bot.id, repository: 'fixture/repo', defaultBranch: 'main',
+    status: 'CANCELLED',
+    createdAt: new Date('2000-01-01'), queuedAt: new Date('2000-01-01'),
+  } });
+  await prisma.taskRunUsage.create({ data: {
+    eventId: randomUUID(), runId: oldRun.id, accountId: account.id, model: 'old-model',
+    inputTokens: 700, occurredAt: new Date('2000-01-01'),
+  } });
+  await prisma.taskRun.createMany({ data: Array.from({ length: 26 }, () => ({
+    userId: admin.id, taskId: task.id, botId: bot.id, repository: 'fixture/repo', defaultBranch: 'main',
+    status: 'FAILED' as const,
+  })) });
+  const recent = (await app.inject({ url: '/api/admin/source/statistics?days=7' })).json();
+  assert.equal(recent.totalRuns, 27);
+  assert.equal(recent.runs.length, 25);
+  assert.equal(recent.tasks[0].runs.length, 5);
+  assert.equal(recent.retries.additionalRuns, 26);
+  assert.equal(recent.retries.tasksRetried, 1);
+  assert.ok(!recent.sdkUsage.some((row: { model: string }) => row.model === 'old-model'));
+  const history = (await app.inject({ url: '/api/admin/source/statistics?days=0&runsPage=2' })).json();
+  assert.equal(history.totalRuns, 28);
+  assert.equal(history.runs.length, 3);
+  assert.ok(history.runs.some((row: { id: string }) => row.id === oldRun.id));
+  assert.ok(history.runUsage.some((row: { runId: string; inputTokens: number }) => row.runId === oldRun.id && row.inputTokens === 700));
+  assert.equal((await app.inject({ url: '/api/admin/source/statistics?days=366' })).statusCode, 400);
 
   let providerCalls = 0;
   let rejectBalance = false;

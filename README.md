@@ -91,6 +91,10 @@ tasków. Nagłówki węzłów umożliwiają zaznaczenie wielu tasków i utworzen
 komentarza; komentarze i Starty można edytować i kolorować. Przeciąganie
 nagłówka komentarza przesuwa również całkowicie objęte nim węzły. Przed
 dodaniem etapu lub taska należy zapisać niezapisane zmiany grafu.
+Source zawsze zachowuje co najmniej jeden nieusuwalny Start. Odczyt starszego
+lub pustego grafu trwale odtwarza `Start Etap 1`; edycja nazwy etapu zmienia
+również nazwę Startu. Zakładka Dokumenty jest ukryta tylko w Source —
+zwykłe projekty zachowują do niej dostęp.
 
 W panelu administratora Source → Statystyki botów widać zadania, wykonawców
 i zapisane użycie modeli. Copilot SDK zapisuje przyszłe zdarzenia użycia;
@@ -102,6 +106,16 @@ Opcjonalny `OPENROUTER_MANAGEMENT_KEY` umożliwia administratorowi odczyt
 salda całego konta OpenRouter (nie tylko Source). Jest to uprzywilejowany klucz:
 skonfiguruj go wyłącznie w chronionym środowisku serwera, nigdy w kodzie,
 przeglądarce ani repozytorium. Bez niego saldo jest oznaczone jako niedostępne.
+Dashboard udostępnia 16 wykresów: trendy tokenów, cache i kosztów, zestawienia
+botów, modeli, agentów i tasków, statusy, błędy, czasy wykonań i limity GitHub.
+Zakres to 7, 30 lub 90 dni albo cała historia; agregacje obejmują cały zakres,
+nie tylko bieżącą stronę. Daty wykresów są w UTC, brakujące pomiary pozostają
+niedostępne, a dokładne wartości trendów można rozwinąć w tabelach.
+Pełne listy uruchomień SDK i wywołań lidera mają niezależną paginację po
+25 wpisów, z agentami, modelami, kontami, zużyciem, datami, czasami,
+testami, błędami i danymi publikacji, o ile zostały zapisane.
+Licznik ponowień oznacza kolejne uruchomienia taska, nie wewnętrzne retry API.
+Statusy tasków pokazują bieżący stan całej roadmapy niezależnie od zakresu.
 
 ### Wydania staging i main
 

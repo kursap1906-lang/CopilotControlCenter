@@ -1099,6 +1099,7 @@ void main() {
       await _tap(tester, 'Roadmapa i zadania');
       await tester.pumpAndSettle();
       expect(find.text('Graf zadań'), findsOneWidget);
+      expect(find.widgetWithText(ChoiceChip, 'Dokumenty'), findsNothing);
       expect(find.text('Start'), findsWidgets);
       expect(find.text('Dodaj task'), findsWidgets);
       expect(find.text('Dodaj etap'), findsNothing);
