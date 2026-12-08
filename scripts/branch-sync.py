@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import urllib.request
 
 BASE = Path("/srv/copilotcontrolcenter")
@@ -71,7 +72,7 @@ def fetch(path):
 
 
 def approvals(control):
-    rows = control.psql("""
+    sql = """
 SELECT json_build_object('id', a.id, 'sha', a.details->>'sha')::text
 FROM "AuditEvent" a
 JOIN "TeamExecution" e ON e.id = a."targetId"
@@ -81,8 +82,19 @@ JOIN "User" u ON u.id = a."userId"
 WHERE a.action = 'SOURCE_RELEASE_APPROVED' AND u.role = 'ADMIN' AND u."lockedAt" IS NULL
   AND a.details->>'repository' = 'kursap1906-lang/CopilotControlCenter'
 ORDER BY a."createdAt", a.id;
-""")
-    return [json.loads(row) for row in rows.splitlines()]
+"""
+    result = []
+    original = control.DB
+    try:
+        for environment in ("staging", "production"):
+            control.DB = f"ccc-{environment}-database-1"
+            for row in control.psql(sql).splitlines():
+                event = json.loads(row)
+                event["id"] = f"{environment}:{event['id']}"
+                result.append(event)
+    finally:
+        control.DB = original
+    return result
 
 
 def synchronize(control):
@@ -90,6 +102,7 @@ def synchronize(control):
     require_clean(PRODUCTION, "main")
     fetch(APP)
     state = json.loads(STATE.read_text()) if STATE.exists() else {"approvals": []}
+    blocked = []
     for event in approvals(control):
         if event["id"] in state["approvals"]:
             continue
@@ -105,7 +118,10 @@ def synchronize(control):
         if completed.returncode == 1:
             staging = sha(git("rev-parse", "release/staging"))
             if commit != staging:
-                raise RuntimeError("Approved staging changed before publication; new approval required.")
+                blocked.append(event["id"])
+                print(f"Approval {event['id']} blocked: staging changed before publication; "
+                      "new approval required.", file=sys.stderr, flush=True)
+                continue
             require_marker(marker("staging"), commit)
             git("merge-base", "--is-ancestor", main, commit)
             git("push", "release", f"{commit}:refs/heads/main")
@@ -128,6 +144,9 @@ def synchronize(control):
         state[environment] = commit
         control.atomic_json(STATE, state)
         print(f"Verified {environment}: {commit}", flush=True)
+    if blocked:
+        raise RuntimeError("Approved staging changed before publication; new approval required: "
+                           + ", ".join(blocked))
 
 
 def main():

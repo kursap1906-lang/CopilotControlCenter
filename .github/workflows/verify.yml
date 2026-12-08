@@ -1,5 +1,6 @@
 name: Verify release
 on:
+  workflow_dispatch:
   push:
     branches: [staging, main, "ccc/**"]
   pull_request:
@@ -24,6 +25,7 @@ jobs:
       - run: npm run db:generate
       - run: npm run db:validate
       - run: npx tsc --noEmit
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
       - run: npm test
       - run: npx tsx --test src/workspace/source-release.test.ts
       - run: python3 scripts/test-branch-sync.py

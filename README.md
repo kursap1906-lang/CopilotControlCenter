@@ -112,6 +112,9 @@ Akceptacja zapisuje trwałe zdarzenie `SOURCE_RELEASE_APPROVED`; synchronizator
 publikuje ten sam commit na `main` wyłącznie fast-forward. Nowszy staging,
 rozbieżna historia albo lokalne zmiany zatrzymują synchronizację zamiast
 nadpisywać pracę. Nie ma automatycznego commita dowolnych plików z serwera.
+Akceptacje są odczytywane z obu baz (panel staging i panel oficjalny).
+Nieaktualna akceptacja blokuje jej publikację, ale nie pobieranie nowszego
+stagingu; nowe zatwierdzenie aktualnego etapu pozwala wznowić promocję.
 
 Usługa `ccc-repository-sync.timer` sprawdza gałęzie co minutę po zakończeniu
 poprzedniego przebiegu, pobiera zmiany i wykonuje wdrożenie odpowiedniego
