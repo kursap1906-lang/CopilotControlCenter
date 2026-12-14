@@ -10,6 +10,7 @@ import { recordBotTaskUsage } from './bot-metrics.ts';
 import { taskRunnerReady } from './task-runner-health.ts';
 import { botRepositoryAccount, botRepositoryInclude } from './bot-repository.ts';
 import { transitionSdkStage } from './sdk-stage.ts';
+import { setProjectTaskWorkStatus } from './task-hierarchy.ts';
 
 const idSchema = z.object({ id: z.string().cuid() }).strict();
 const listSchema = z.object({ taskId: z.string().cuid().optional() }).strict();
@@ -97,7 +98,7 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
         },
       });
       await transitionSdkStage(tx, task, 'RUNNING', created.id);
-      await tx.projectTask.update({ where: { id }, data: { status: 'IN_PROGRESS' } });
+      await setProjectTaskWorkStatus(tx, id, 'IN_PROGRESS');
       await tx.auditEvent.create({
         data: { userId, botId: task.bot.id, action: 'TASK_RUN_QUEUED', targetType: 'TaskRun', targetId: created.id },
       });
@@ -161,6 +162,7 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
         const run = await tx.taskRun.findUniqueOrThrow({ where: { id } });
         const task = await tx.projectTask.findUniqueOrThrow({ where: { id: run.taskId } });
         await transitionSdkStage(tx, task, 'CANCELLED', id);
+        await setProjectTaskWorkStatus(tx, run.taskId, 'TODO');
       }
       return changed;
     });
@@ -171,9 +173,6 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
       if (running.count === 0) throw new ApiError(409, 'RUN_NOT_ACTIVE', 'To uruchomienie nie jest aktywne.');
     }
     const run = await ownedRun(id, userId);
-    if (run.status === 'CANCELLED') {
-      await prisma.projectTask.updateMany({ where: { id: run.taskId, status: 'IN_PROGRESS' }, data: { status: 'TODO' } });
-    }
     return { run: summary(run) };
   });
 
@@ -244,7 +243,7 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
         data: { status: 'REJECTED', reviewedAt: new Date(), errorMessage: reason },
       });
       if (claimed.count !== 1) throw new ApiError(409, 'RUN_CHANGED_CONCURRENTLY', 'Uruchomienie zostało zmienione. Odśwież widok.');
-      await tx.projectTask.update({ where: { id: run.taskId }, data: { status: 'TODO' } });
+      await setProjectTaskWorkStatus(tx, run.taskId, 'TODO');
       const task = await tx.projectTask.findUniqueOrThrow({ where: { id: run.taskId } });
       await transitionSdkStage(tx, task, 'CHANGES_REQUESTED', id);
       await tx.auditEvent.create({
@@ -362,7 +361,7 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
         if (completeTask) {
           const task = await tx.projectTask.findUniqueOrThrow({ where: { id: run.taskId } });
           await transitionSdkStage(tx, task, 'APPROVED', id);
-          await tx.projectTask.update({ where: { id: run.taskId }, data: { status: 'COMPLETED' } });
+          await setProjectTaskWorkStatus(tx, run.taskId, 'COMPLETED');
           await recordBotTaskUsage(tx, run.taskId);
           const content = task.githubStageId
             ? `Etap został zatwierdzony, sprawdzony i opublikowany na gałęzi ${branch}. Zmiany nie zostały scalone do main.`

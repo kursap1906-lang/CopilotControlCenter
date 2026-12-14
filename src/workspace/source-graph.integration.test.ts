@@ -8,6 +8,7 @@ import { encryptSecret } from '../security/secrets.ts';
 import { registerTeamExecution } from './team-execution.ts';
 import { registerWorkspaceRoutes } from './routes.ts';
 import { executionDataSchema, requiredProjectRoadmap, sourceStageFields, sourceTaskGraphMilestone } from './team-execution-state.ts';
+import { setProjectTaskWorkStatus } from './task-hierarchy.ts';
 
 test('Source stages, graph membership and comments persist transactionally', async context => {
   const databaseUrl = process.env.SOURCE_GRAPH_TEST_DATABASE_URL;
@@ -160,6 +161,67 @@ test('Source stages, graph membership and comments persist transactionally', asy
   };
   let state = await get();
   assert.deepEqual(state.sourceStages.map((stage: { number: number; title: string }) => [stage.number, stage.title]), [[1, 'Etap 1']]);
+  const firstSubtaskResponse = await app.inject({
+    method: 'POST',
+    url: `/api/workspace/tasks/${task.id}/subtasks`,
+    payload: {
+      title: 'Validate API contract',
+      description: 'Add a focused contract test.',
+      botId: null,
+      executionPrompt: 'Use only the authorized repository and run the focused test.',
+    },
+  });
+  assert.equal(firstSubtaskResponse.statusCode, 201, firstSubtaskResponse.body);
+  const firstSubtask = firstSubtaskResponse.json().subtask;
+  assert.equal(firstSubtask.subtaskNumber, 1);
+  const secondSubtaskResponse = await app.inject({
+    method: 'POST',
+    url: `/api/workspace/tasks/${task.id}/subtasks`,
+    payload: {
+      title: 'Review API contract',
+      botId: null,
+      dependencyIds: [firstSubtask.id],
+    },
+  });
+  assert.equal(secondSubtaskResponse.statusCode, 201, secondSubtaskResponse.body);
+  assert.equal(secondSubtaskResponse.json().subtask.subtaskNumber, 2);
+  const subtaskDetails = await app.inject({
+    url: `/api/workspace/tasks/${task.id}/subtasks`,
+  });
+  assert.equal(subtaskDetails.statusCode, 200, subtaskDetails.body);
+  assert.deepEqual(subtaskDetails.json().subtasks.map((item: { subtaskNumber: number }) => item.subtaskNumber), [1, 2]);
+  const nestedSubtask = await app.inject({
+    method: 'POST',
+    url: `/api/workspace/tasks/${firstSubtask.id}/subtasks`,
+    payload: { title: 'Nested work', botId: null },
+  });
+  assert.equal(nestedSubtask.statusCode, 404);
+  const illegalStageChange = await app.inject({
+    method: 'PATCH',
+    url: `/api/workspace/tasks/${firstSubtask.id}`,
+    payload: { milestoneId: 'other-stage' },
+  });
+  assert.equal(illegalStageChange.statusCode, 409);
+  assert.equal(illegalStageChange.json().code, 'SUBTASK_MILESTONE_INHERITED');
+  const graphWithSubtasks = await get();
+  const parentNode = graphWithSubtasks.sourceGraphTasks.find((item: { id: string }) => item.id === task.id);
+  assert.equal(parentNode.subtasks.length, 2);
+  assert.equal(graphWithSubtasks.sourceGraphTasks.some((item: { id: string }) => item.id === firstSubtask.id), false);
+  const dependencyProtected = await app.inject({
+    method: 'DELETE',
+    url: `/api/workspace/tasks/${task.id}/subtasks/${firstSubtask.id}`,
+  });
+  assert.equal(dependencyProtected.statusCode, 409);
+  assert.equal(dependencyProtected.json().code, 'SUBTASK_HAS_DEPENDENTS');
+  assert.equal((await app.inject({
+    method: 'DELETE',
+    url: `/api/workspace/tasks/${task.id}/subtasks/${secondSubtaskResponse.json().subtask.id}`,
+  })).statusCode, 204);
+  assert.equal((await app.inject({
+    method: 'DELETE',
+    url: `/api/workspace/tasks/${task.id}/subtasks/${firstSubtask.id}`,
+  })).statusCode, 204);
+  state = await get();
   const create = await app.inject({
     method: 'POST', url: `${path}/source-stages`,
     payload: { version: state.version, title: 'Drugi etap', description: 'Opis', color: '#5C9BFF' },
@@ -206,6 +268,12 @@ test('Source stages, graph membership and comments persist transactionally', asy
     const first = await prisma.projectTask.create({ data: {
       userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
       botId: worker.id, title: 'First', inputs: ['in'], outputs: ['out'],
+    } });
+    const firstSubtask = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
+      parentTaskId: first.id, subtaskNumber: 1, botId: worker.id, title: 'First validation',
+      executionPrompt: 'Validate the first task against its acceptance criteria.',
+      inputs: ['in'], outputs: ['out'],
     } });
     const second = await prisma.projectTask.create({ data: {
       userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'task-graph',
@@ -272,11 +340,17 @@ test('Source stages, graph membership and comments persist transactionally', asy
     assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
     const data = parsed.data;
     assert.equal(data.items.length, 2);
+    assert.ok(data.items.some(item => item.taskId === firstSubtask.id));
+    assert.ok(data.items.every(item => item.taskId !== first.id));
+    assert.ok(data.items.find(item => item.taskId === firstSubtask.id)!.description.includes(firstSubtask.executionPrompt!));
     assert.deepEqual(data.items.find(item => item.taskId === second.id)!.dependsOn, [`t-${first.id}`]);
     data.phase = 'READY';
     for (const item of data.items) item.state = 'COMPLETED';
     await prisma.teamExecution.update({ where: { id: executionId }, data: { state: 'READY', data } });
-    await prisma.projectTask.update({ where: { id: first.id }, data: { status: 'COMPLETED' } });
+    await prisma.$transaction(tx =>
+      setProjectTaskWorkStatus(tx, firstSubtask.id, 'COMPLETED'),
+    );
+    assert.equal((await prisma.projectTask.findUniqueOrThrow({ where: { id: first.id } })).status, 'COMPLETED');
     const premature = await app.inject({
       method: 'POST', url: `${path}/approve-milestone`, payload: { confirmed: true, sha },
     });

@@ -5,7 +5,7 @@ import {
   leaderPlanSchema, validateLeaderAssignments, nextExecutionItem,
   assertReleaseReady, publicPreviewUrl, executionDataSchema,
   roadmapSchema, readyParallelItems, taskFileScopesSchema,
-  ownerRevisionPlanSchema,
+  ownerRevisionPlanSchema, usesSourceStaging, executionItemDependencyKeys,
 } from './team-execution-state.ts';
 import { coordinationFingerprint } from '../ai/coordination.ts';
 
@@ -15,6 +15,29 @@ const task = {
   dependsOn: [], approval: 'leader' as const,
 };
 const requestId = 'c8d90715-2588-44c8-96f6-c59f04591072';
+test('Source staging routing remains compatible with active legacy executions', () => {
+  assert.equal(usesSourceStaging({ isSource: true, testBranch: 'staging' }), true);
+  assert.equal(usesSourceStaging({ isSource: undefined, testBranch: 'staging' }), true);
+  assert.equal(usesSourceStaging({ isSource: false, testBranch: 'staging' }), false);
+  assert.equal(usesSourceStaging({ isSource: true, testBranch: 'ccc/test-project' }), false);
+});
+test('execution dependencies expand parent edges into every executable child task', () => {
+  const executions = [
+    { id: 'sub-a', parentTaskId: 'parent' },
+    { id: 'sub-b', parentTaskId: 'parent' },
+    { id: 'next', parentTaskId: null },
+  ];
+  assert.deepEqual(executionItemDependencyKeys({
+    id: 'next',
+    parentTaskId: null,
+    prerequisites: [{ dependsOnTaskId: 'parent' }],
+  }, executions), ['t-sub-a', 't-sub-b']);
+  assert.deepEqual(executionItemDependencyKeys({
+    id: 'sub-b',
+    parentTaskId: 'parent',
+    prerequisites: [{ dependsOnTaskId: 'sub-a' }],
+  }, executions), ['t-sub-a']);
+});
 test('roadmap stores positions and a dependency graph without cycles or dangling edges', () => {
   const first = { id: 'api', title: 'API', dependsOn: [], position: { x: 10, y: 20 } };
   const second = { id: 'ui', title: 'UI', dependsOn: ['api'], position: { x: 300, y: 120 } };

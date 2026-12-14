@@ -291,6 +291,17 @@ typedef WorkspaceTask = ({
   List<String> dependencyIds,
   List<WorkspaceTaskConnection> connections,
   WorkspaceTaskPosition? canvasPosition,
+  List<WorkspaceSubtask> subtasks,
+});
+typedef WorkspaceSubtask = ({
+  String id,
+  int number,
+  String title,
+  String description,
+  String status,
+  String priority,
+  String? botId,
+  String? executionPrompt,
 });
 typedef WorkspaceTaskConnection = ({
   String dependsOnTaskId,
@@ -739,6 +750,29 @@ WorkspaceTask parseWorkspaceTask(Object? value) {
     canvasPosition: position == null
         ? null
         : (x: (x as num).toDouble(), y: (y as num).toDouble()),
+    subtasks: _list(task['subtasks'] ?? [], (value) {
+      final subtask = _object(value);
+      return (
+        id: _id(subtask['id']),
+        number: _integer(subtask['subtaskNumber']),
+        title: _text(subtask['title']),
+        description: _text(subtask['description']),
+        status: _code(subtask['status'], {
+          'TODO',
+          'IN_PROGRESS',
+          'BLOCKED',
+          'COMPLETED',
+        }),
+        priority: _code(subtask['priority'], {
+          'LOW',
+          'NORMAL',
+          'HIGH',
+          'URGENT',
+        }),
+        botId: _nullableId(subtask['botId']),
+        executionPrompt: _nullableText(subtask['executionPrompt']),
+      );
+    }),
   );
 }
 
