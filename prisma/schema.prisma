@@ -198,7 +198,7 @@ model User {
   communityChatBan          CommunityChatBan?             @relation("ChatBannedUser")
   communityChatBansIssued   CommunityChatBan[]            @relation("ChatBanAdministrator")
   communityProfile          CommunityProfile?
-  sourceWorkspace            SourceWorkspace?              @relation("SourceWorkspaceAdmin")
+  sourceWorkspace           SourceWorkspace?              @relation("SourceWorkspaceAdmin")
 }
 
 model TokenWallet {
@@ -376,43 +376,43 @@ model BotDefinitionVersion {
 }
 
 model Project {
-  id                    String                        @id @default(cuid())
-  userId                String
-  name                  String
-  projectType           String                        @default("APPLICATION_CREATION")
-  description           String                        @default("") @db.Text
-  repository            String?
-  repositoryId          String?
-  defaultBranch         String?
-  mainGithubAccountId   String?
-  brief                 String                        @default("") @db.Text
-  briefSurveyDraft      Json?                         @db.JsonB
-  briefBackgroundSettings Json?                       @db.JsonB
-  repositoryContext     String                        @default("") @db.Text
-  isDraft               Boolean                       @default(false)
-  deletedAt             DateTime?                     @db.Timestamptz(6)
-  aiAnalyses            AiAnalysis[]
-  briefTokenPools       ProjectBriefTokenPool[]
-  researchSources       ProjectResearchSource[]
-  createdAt             DateTime                      @default(now()) @db.Timestamptz(6)
-  updatedAt             DateTime                      @updatedAt @db.Timestamptz(6)
-  user                  User                          @relation(fields: [userId], references: [id], onDelete: Restrict)
-  mainGithubAccount     GitHubAccount?                @relation(fields: [mainGithubAccountId], references: [id], onDelete: Restrict)
-  documents             Document[]
-  scans                 ProjectScan[]
-  tasks                 ProjectTask[]
-  messages              ProjectMessage[]
-  helpRequests          ProjectHelpRequest[]
-  checkpoints           ProjectCheckpoint[]
-  teams                 Team[]
-  bots                  Bot[]
-  files                 WorkspaceFile[]
-  communityPublications CommunityProjectPublication[]
-  applicationControl    ApplicationControl?
-  applicationIncidents  ApplicationIncident[]
-  applicationEvents     ApplicationEvent[]
-  briefEditQueue        ProjectBriefQueuedEdit[]
-  sourceWorkspace       SourceWorkspace?
+  id                      String                        @id @default(cuid())
+  userId                  String
+  name                    String
+  projectType             String                        @default("APPLICATION_CREATION")
+  description             String                        @default("") @db.Text
+  repository              String?
+  repositoryId            String?
+  defaultBranch           String?
+  mainGithubAccountId     String?
+  brief                   String                        @default("") @db.Text
+  briefSurveyDraft        Json?                         @db.JsonB
+  briefBackgroundSettings Json?                         @db.JsonB
+  repositoryContext       String                        @default("") @db.Text
+  isDraft                 Boolean                       @default(false)
+  deletedAt               DateTime?                     @db.Timestamptz(6)
+  aiAnalyses              AiAnalysis[]
+  briefTokenPools         ProjectBriefTokenPool[]
+  researchSources         ProjectResearchSource[]
+  createdAt               DateTime                      @default(now()) @db.Timestamptz(6)
+  updatedAt               DateTime                      @updatedAt @db.Timestamptz(6)
+  user                    User                          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  mainGithubAccount       GitHubAccount?                @relation(fields: [mainGithubAccountId], references: [id], onDelete: Restrict)
+  documents               Document[]
+  scans                   ProjectScan[]
+  tasks                   ProjectTask[]
+  messages                ProjectMessage[]
+  helpRequests            ProjectHelpRequest[]
+  checkpoints             ProjectCheckpoint[]
+  teams                   Team[]
+  bots                    Bot[]
+  files                   WorkspaceFile[]
+  communityPublications   CommunityProjectPublication[]
+  applicationControl      ApplicationControl?
+  applicationIncidents    ApplicationIncident[]
+  applicationEvents       ApplicationEvent[]
+  briefEditQueue          ProjectBriefQueuedEdit[]
+  sourceWorkspace         SourceWorkspace?
 
   @@index([userId, updatedAt])
   @@index([userId, deletedAt, updatedAt])
@@ -514,26 +514,26 @@ model ProjectResearchSource {
 }
 
 model Team {
-  id                 String               @id @default(cuid())
-  userId             String
-  name               String
-  leaderProvider     String               @default("GITHUB")
-  description        String               @default("") @db.Text
-  botDefinitionIds   String[]             @default([])
-  roadmap            Json                 @default("[]") @db.JsonB
-  sourceCanvasComments Json                @default("[]") @db.JsonB
-  projectId          String?
-  deletedAt          DateTime?            @db.Timestamptz(6)
-  createdAt          DateTime             @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime             @updatedAt @db.Timestamptz(6)
-  user               User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
-  bots               TeamBot[]
-  project            Project?             @relation(fields: [projectId], references: [id], onDelete: Restrict)
-  tasks              ProjectTask[]
-  aiAnalyses         AiAnalysis[]
-  documents          Document[]
-  executions         TeamExecution[]
-  maintainedProjects ApplicationControl[]
+  id                   String               @id @default(cuid())
+  userId               String
+  name                 String
+  leaderProvider       String               @default("GITHUB")
+  description          String               @default("") @db.Text
+  botDefinitionIds     String[]             @default([])
+  roadmap              Json                 @default("[]") @db.JsonB
+  sourceCanvasComments Json                 @default("[]") @db.JsonB
+  projectId            String?
+  deletedAt            DateTime?            @db.Timestamptz(6)
+  createdAt            DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime             @updatedAt @db.Timestamptz(6)
+  user                 User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  bots                 TeamBot[]
+  project              Project?             @relation(fields: [projectId], references: [id], onDelete: Restrict)
+  tasks                ProjectTask[]
+  aiAnalyses           AiAnalysis[]
+  documents            Document[]
+  executions           TeamExecution[]
+  maintainedProjects   ApplicationControl[]
 
   @@unique([userId, name])
   @@index([userId, updatedAt])
@@ -606,6 +606,9 @@ model ProjectTask {
   isStart            Boolean           @default(false)
   botId              String?
   teamId             String?
+  parentTaskId       String?
+  subtaskNumber      Int?
+  executionPrompt    String?           @db.Text
   githubStageId      String?           @unique
   milestoneId        String?           @db.VarChar(50)
   estimatedMinutes   Int?
@@ -620,12 +623,15 @@ model ProjectTask {
   user               User              @relation(fields: [userId], references: [id], onDelete: Restrict)
   bot                Bot?              @relation(fields: [botId], references: [id], onDelete: Restrict)
   team               Team?             @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  parentTask         ProjectTask?      @relation("ProjectTaskSubtasks", fields: [parentTaskId], references: [id], onDelete: Restrict)
+  subtasks           ProjectTask[]     @relation("ProjectTaskSubtasks")
   prerequisites      TaskDependency[]  @relation("TaskPrerequisites")
   dependents         TaskDependency[]  @relation("TaskDependents")
   runs               TaskRun[]
   botFeedback        BotTaskFeedback[]
   githubStage        Stage?            @relation(fields: [githubStageId], references: [id], onDelete: Restrict)
 
+  @@unique([parentTaskId, subtaskNumber])
   @@index([projectId, status, updatedAt])
   @@index([userId, updatedAt])
   @@index([teamId, botId])
@@ -783,7 +789,7 @@ model AiAnalysis {
   project                 Project?                 @relation(fields: [projectId], references: [id], onDelete: Restrict)
   team                    Team?                    @relation(fields: [teamId], references: [id], onDelete: Restrict)
   budget                  AiBudgetPeriod           @relation(fields: [budgetMonth], references: [month], onDelete: Restrict)
-  briefTokenPool          ProjectBriefTokenPool?    @relation(fields: [briefTokenPoolId], references: [id], onDelete: Restrict)
+  briefTokenPool          ProjectBriefTokenPool?   @relation(fields: [briefTokenPoolId], references: [id], onDelete: Restrict)
   projectBriefCheckpoints ProjectBriefCheckpoint[]
   queuedBriefEdits        ProjectBriefQueuedEdit[]
 

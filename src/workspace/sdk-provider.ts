@@ -4,6 +4,7 @@ import { ApiError } from '../http/errors.ts';
 import { botRepositoryAccount, botRepositoryInclude } from './bot-repository.ts';
 import { taskRunnerReady } from './task-runner-health.ts';
 import { isMandatoryOpenAiLeader } from './team-leader.ts';
+import { setProjectTaskWorkStatus } from './task-hierarchy.ts';
 
 function taskResult(run: TaskRun): CopilotTask {
   const state = run.status === 'PR_OPENED' ? 'completed'
@@ -57,7 +58,7 @@ export class SdkCopilotProvider implements CopilotProvider {
         where: { taskId: task.id, status: { in: ['QUEUED', 'RUNNING', 'AWAITING_REVIEW', 'APPROVED', 'PUSHED'] } },
       });
       if (active) throw new ApiError(409, 'RUN_ALREADY_ACTIVE', 'To zadanie ma już aktywne uruchomienie SDK.');
-      await tx.projectTask.update({ where: { id: task.id }, data: { status: 'IN_PROGRESS' } });
+      await setProjectTaskWorkStatus(tx, task.id, 'IN_PROGRESS');
       return tx.taskRun.create({
         data: {
           userId: bot.userId, botId: bot.id, taskId: task.id, repository: bot.repository,

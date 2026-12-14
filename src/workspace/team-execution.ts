@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { assertDeployedSourceCommit, sourceRepository } from "./source-release.ts";
+import { assertDeployedSourceCommit, executionBaseBranch } from "./source-release.ts";
+import { setProjectTaskWorkStatus } from "./task-hierarchy.ts";
 import { copyApplicationControl } from "./application-control-bundle.ts";
 import { maintenanceSafety } from "./application-control.ts";
 import type { MaintenanceStart } from "./application-maintenance.ts";
@@ -38,6 +39,8 @@ import {
 } from "./build-verification.ts";
 import {
   executionDataSchema,
+  executionItemDependencyKeys,
+  usesSourceStaging,
   leaderPlanSchema,
   nextExecutionItem,
   validateLeaderAssignments,
@@ -518,6 +521,9 @@ export function registerTeamExecution(
       );
     item.revision++;
     item.description = `${item.description.slice(0, 3500)}\nPOPRAWKI LIDERA:\n${instructions.slice(0, 1500)}`;
+    if (usesSourceStaging(data)) {
+      item.branch = `${item.branch.replace(/\/attempt-\d+$/, "")}/attempt-${item.revision + 1}`;
+    }
     item.state = "PENDING";
     delete item.reviewAnalysisId;
     delete item.reviewRequestKey;
@@ -694,7 +700,11 @@ export function registerTeamExecution(
           ),
           approval: "leader",
           taskId: created.id,
-          branch: `ccc/worker-${team.id}-${task.botId}`,
+          branch: source
+            ? `ccc/source/stage-${milestone.id}/${task.parentTaskId
+                ? `task-${task.parentTaskId}/subtask-${task.id}`
+                : `task-${task.id}`}/attempt-1`
+            : `ccc/worker-${team.id}-${task.botId}`,
           state: "PENDING",
           revision: 0,
           fileScopes: task.fileScopes,
@@ -803,7 +813,7 @@ export function registerTeamExecution(
           base: data.testBranch,
           body: `Zakończono ${data.items.length} zadań. Wymagana akceptacja właściciela etapu; main bez zmian.`,
         })).data;
-      if (data.repository === sourceRepository && data.testBranch === "staging") {
+      if (usesSourceStaging(data)) {
         const head = await branchSha(github, data.leaderBranch);
         await checkedPull(github, pull.number, data.leaderBranch, "staging", head);
         await requireGreenChecks(github, head);
@@ -968,10 +978,9 @@ export function registerTeamExecution(
         delete data.decisionAnalysisId;
         delete data.decisionRequestKey;
       }
-      await prisma.projectTask.update({
-        where: { id: item.taskId },
-        data: { status: "IN_PROGRESS" },
-      });
+      await prisma.$transaction(tx =>
+        setProjectTaskWorkStatus(tx, item.taskId, "IN_PROGRESS"),
+      );
       log(data, `Lider OpenRouter uruchomił ${item.title} przez Copilot SDK.`);
       await message(
         id,
@@ -1728,12 +1737,17 @@ export function registerTeamExecution(
             );
           item.state = "SUBMITTING";
           await save(id, data);
+          const executionPrompt = `Zrealizuj zadanie lidera: ${item.title}\n${item.description}\nNajpierw zintegruj aktualną ${data.testBranch} do gałęzi roboczej bez resetu i force-push. Ukończ działający przyrost i zielone CI. Pozostaw PR do ${data.testBranch} do review lidera.\n${data.milestoneId ? `Wspólna gałąź całego etapu: ${item.branch}. Czytaj dokumentację, .ccc/team-plan.json i WSZYSTKIE .ccc/handoffs/. Poprzednie zadania i ich wyniki: ${JSON.stringify(data.items.filter((previous) => previous.state === "COMPLETED").map((previous) => ({ title: previous.title, sha: previous.headSha, review: previous.reviewReason })))}. Zapisz .ccc/handoffs/${item.key}.md z kontraktami, zmianami, wynikami testów i wskazówkami dla kolejnego bota. Nie twórz innej gałęzi ani PR; kontynuuj istniejący PR etapu. Nie usuwaj prac innych botów.` : ""}`;
+          await prisma.projectTask.update({
+            where: { id: item.taskId },
+            data: { executionPrompt },
+          });
           const task = await launch(
             team,
             data,
             item.botId,
             item.branch,
-            `Zrealizuj zadanie lidera: ${item.title}\n${item.description}\nNajpierw zintegruj aktualną ${data.testBranch} do gałęzi roboczej bez resetu i force-push. Ukończ działający przyrost i zielone CI. Pozostaw PR do ${data.testBranch} do review lidera.\n${data.milestoneId ? `Wspólna gałąź całego etapu: ${item.branch}. Czytaj dokumentację, .ccc/team-plan.json i WSZYSTKIE .ccc/handoffs/. Poprzednie zadania i ich wyniki: ${JSON.stringify(data.items.filter((previous) => previous.state === "COMPLETED").map((previous) => ({ title: previous.title, sha: previous.headSha, review: previous.reviewReason })))}. Zapisz .ccc/handoffs/${item.key}.md z kontraktami, zmianami, wynikami testów i wskazówkami dla kolejnego bota. Nie twórz innej gałęzi ani PR; kontynuuj istniejący PR etapu. Nie usuwaj prac innych botów.` : ""}`,
+            executionPrompt,
           );
           item.taskIdExternal = task.id;
           item.state = "RUNNING";
@@ -1741,10 +1755,9 @@ export function registerTeamExecution(
             data,
             `Pracuje ${team.bots.find((member) => member.botId === item.botId)!.bot.name}: ${item.title}`,
           );
-          await prisma.projectTask.update({
-            where: { id: item.taskId },
-            data: { status: "IN_PROGRESS" },
-          });
+          await prisma.$transaction(tx =>
+            setProjectTaskWorkStatus(tx, item.taskId, "IN_PROGRESS"),
+          );
           await save(id, data);
         } else if (item.state === "RUNNING") {
           if (!item.taskIdExternal)
@@ -1864,10 +1877,7 @@ export function registerTeamExecution(
             item.headSha = currentSha;
             item.state = "COMPLETED";
             await prisma.$transaction(async (tx) => {
-              await tx.projectTask.update({
-                where: { id: item.taskId },
-                data: { status: "COMPLETED" },
-              });
+              await setProjectTaskWorkStatus(tx, item.taskId, "COMPLETED");
               await recordBotTaskUsage(tx, item.taskId);
             });
             log(
@@ -2120,10 +2130,7 @@ export function registerTeamExecution(
       );
     item.state = "COMPLETED";
     await prisma.$transaction(async (tx) => {
-      await tx.projectTask.update({
-        where: { id: item.taskId },
-        data: { status: "COMPLETED" },
-      });
+      await setProjectTaskWorkStatus(tx, item.taskId, "COMPLETED");
       await recordBotTaskUsage(tx, item.taskId);
       if (preferences.automaticCheckpoints) {
         const task = await tx.projectTask.findUnique({
@@ -2365,6 +2372,20 @@ export function registerTeamExecution(
     const tasks = await prisma.projectTask.findMany({
       where: { teamId: team.id, userId: team.userId },
       include: {
+        subtasks: {
+          orderBy: [{ subtaskNumber: "asc" }, { id: "asc" }],
+          select: {
+            id: true,
+            subtaskNumber: true,
+            title: true,
+            description: true,
+            status: true,
+            priority: true,
+            botId: true,
+            executionPrompt: true,
+            updatedAt: true,
+          },
+        },
         prerequisites: {
           select: { dependsOnTaskId: true, outputPort: true, inputPort: true },
           orderBy: { dependsOnTaskId: "asc" },
@@ -2375,7 +2396,9 @@ export function registerTeamExecution(
     });
     const graphStages = source ? sourceGraphStages(roadmap) : [];
     const graphStageIds = new Set(graphStages.map(stage => stage.id));
-    const graphTasks = tasks.filter(task => task.milestoneId && graphStageIds.has(task.milestoneId));
+    const graphTasks = tasks.filter(task =>
+      !task.parentTaskId && task.milestoneId && graphStageIds.has(task.milestoneId),
+    );
     const sourceStages = graphStages.map(stage => ({
       ...stage,
       hasStart: graphTasks.some(task => task.isStart && task.milestoneId === stage.id),
@@ -2387,7 +2410,9 @@ export function registerTeamExecution(
       version: team.updatedAt.toISOString(),
       taskGraphVersion: new Date(Math.max(
         team.updatedAt.getTime(),
-        ...(source ? graphTasks : tasks).map((task) => task.updatedAt.getTime()),
+        ...(source
+          ? graphTasks.flatMap(task => [task, ...task.subtasks])
+          : tasks).map(task => task.updatedAt.getTime()),
       )).toISOString(),
       executions: runs.map((run) => ({
         id: run.id,
@@ -2591,8 +2616,12 @@ export function registerTeamExecution(
       }
       const stages = sourceGraphStages(roadmapSchema.parse(current.roadmap));
       const tasks = await tx.projectTask.findMany({
-        where: { teamId: team.id, userId: team.userId, milestoneId: { in: stages.map(stage => stage.id) } },
+        where: {
+          teamId: team.id, userId: team.userId, parentTaskId: null,
+          milestoneId: { in: stages.map(stage => stage.id) },
+        },
         include: {
+          subtasks: { select: { updatedAt: true } },
           prerequisites: {
             select: { dependsOnTaskId: true, outputPort: true, inputPort: true },
           },
@@ -2601,7 +2630,7 @@ export function registerTeamExecution(
       });
       const version = new Date(Math.max(
         current.updatedAt.getTime(),
-        ...tasks.map((task) => task.updatedAt.getTime()),
+        ...tasks.flatMap(task => [task.updatedAt.getTime(), ...task.subtasks.map(subtask => subtask.updatedAt.getTime())]),
       )).toISOString();
       if (version !== input.version) {
         throw new ApiError(409, "TASK_GRAPH_CHANGED", "Graf zmienił się. Wczytaj aktualną wersję przed zapisem.");
@@ -2689,6 +2718,10 @@ export function registerTeamExecution(
             canvasPosition: { x: position.x, y: position.y },
             milestoneId: start.milestoneId,
           },
+        });
+        await tx.projectTask.updateMany({
+          where: { parentTaskId: task.id },
+          data: { milestoneId: start.milestoneId },
         });
       }
       await tx.auditEvent.create({
@@ -2961,6 +2994,7 @@ export function registerTeamExecution(
       const tasks = await prisma.projectTask.findMany({
         where: {
           teamId: team.id, userId: team.userId,
+          parentTaskId: null,
           milestoneId: { in: sourceGraphStages(roadmap).map(stage => stage.id) },
         },
         include: { prerequisites: { select: { dependsOnTaskId: true, outputPort: true, inputPort: true } } },
@@ -3028,13 +3062,15 @@ export function registerTeamExecution(
       accountId,
       project.repository!,
     );
-    const baseSha = await branchSha(github, "main");
+    const baseBranch = executionBaseBranch(Boolean(source), project.defaultBranch);
+    const baseSha = await branchSha(github, baseBranch);
     const data: ExecutionData = {
       repository: project.repository!,
       accountId,
-      baseBranch: "main",
+      baseBranch,
       baseSha,
-      testBranch: source && project.repository === sourceRepository ? "staging" : `ccc/test-${project.id}`,
+      isSource: Boolean(source),
+      testBranch: source ? "staging" : `ccc/test-${project.id}`,
       leaderBotId: leader.id,
       leaderBranch: milestone
         ? `ccc/roadmap-${team.id}-${milestone.id}`
@@ -3085,9 +3121,22 @@ export function registerTeamExecution(
       const tasks = await prisma.projectTask.findMany({
         where: {
           teamId: team.id, milestoneId: milestone.id,
-          ...(source ? { isStart: false, status: "TODO" as const } : {}),
+          OR: [
+            { parentTaskId: null, subtasks: { none: {} } },
+            { parentTaskId: { not: null } },
+          ],
+          ...(source ? {
+            status: "TODO" as const,
+          } : {}),
         },
         include: {
+          parentTask: {
+            include: {
+              prerequisites: {
+                include: { dependsOn: { select: { milestoneId: true, status: true } } },
+              },
+            },
+          },
           prerequisites: {
             include: {
               dependsOn: { select: { milestoneId: true, status: true } },
@@ -3107,7 +3156,7 @@ export function registerTeamExecution(
             task.status !== "TODO" ||
             task.githubStageId ||
             !team.bots.some((member) => member.botId === task.botId) ||
-            task.prerequisites.some(
+            [...task.prerequisites, ...(task.parentTask?.prerequisites ?? [])].some(
               (edge) =>
                 edge.dependsOn.milestoneId !== milestone.id &&
                 edge.dependsOn.status !== "COMPLETED",
@@ -3125,12 +3174,18 @@ export function registerTeamExecution(
         taskId: task.id,
         botId: task.botId!,
         title: task.title,
-        description: `${task.description}\nKryteria: ${task.acceptanceCriteria.join("; ")}\nEstymata: ${task.estimatedMinutes ?? "nie ustalono"} min`,
-        dependsOn: task.prerequisites
-          .filter((edge) =>
-            tasks.some((candidate) => candidate.id === edge.dependsOnTaskId),
-          )
-          .map((edge) => `t-${edge.dependsOnTaskId}`),
+        description: [
+          task.description,
+          task.executionPrompt ? `Prompt wykonawczy: ${task.executionPrompt}` : "",
+          `Kryteria: ${task.acceptanceCriteria.join("; ")}`,
+          `Estymata: ${task.estimatedMinutes ?? "nie ustalono"} min`,
+        ].filter(Boolean).join("\n"),
+        dependsOn: executionItemDependencyKeys({
+          id: task.id,
+          parentTaskId: task.parentTaskId,
+          prerequisites: task.prerequisites,
+          inheritedPrerequisites: task.parentTask?.prerequisites,
+        }, tasks),
         fileScopes: task.fileScopes,
         taskUpdatedAt: task.updatedAt.toISOString(),
         approval: "leader",
@@ -3194,6 +3249,7 @@ export function registerTeamExecution(
           const allTasks = await tx.projectTask.findMany({
             where: {
               teamId: team.id, userId: team.userId,
+              parentTaskId: null,
               milestoneId: { in: sourceGraphStages(roadmapSchema.parse(current.roadmap)).map(stage => stage.id) },
             },
             include: { prerequisites: { select: { dependsOnTaskId: true, outputPort: true, inputPort: true } } },
@@ -3203,9 +3259,24 @@ export function registerTeamExecution(
         const tasks = await tx.projectTask.findMany({
           where: {
             teamId: team.id, milestoneId: data.milestoneId,
-            ...(source ? { isStart: false, status: "TODO" as const } : {}),
+            OR: [
+              { parentTaskId: null, subtasks: { none: {} } },
+              { parentTaskId: { not: null } },
+            ],
+            ...(source ? {
+              status: "TODO" as const,
+            } : {}),
           },
           include: {
+            parentTask: {
+              include: {
+                prerequisites: {
+                  include: {
+                    dependsOn: { select: { status: true } },
+                  },
+                },
+              },
+            },
             prerequisites: {
               select: {
                 dependsOnTaskId: true,
@@ -3222,20 +3293,18 @@ export function registerTeamExecution(
               !task ||
               task.updatedAt.toISOString() !== item.taskUpdatedAt ||
               task.status !== "TODO" ||
-              task.prerequisites.some(
-                (edge) =>
-                  !data.items.some(
-                    (candidate) => candidate.taskId === edge.dependsOnTaskId,
-                  ) && edge.dependsOn.status !== "COMPLETED",
-              ) ||
-              JSON.stringify(
-                task.prerequisites
-                  .filter((edge) =>
-                    tasks.some((task) => task.id === edge.dependsOnTaskId),
-                  )
-                  .map((edge) => `t-${edge.dependsOnTaskId}`)
-                  .sort(),
-              ) !== JSON.stringify([...item.dependsOn].sort())
+              [...task.prerequisites, ...(task.parentTask?.prerequisites ?? [])].some(edge => {
+                const childUnits = tasks.filter(candidate => candidate.parentTaskId === edge.dependsOnTaskId);
+                const represented = childUnits.length > 0 ||
+                  tasks.some(candidate => candidate.id === edge.dependsOnTaskId);
+                return !represented && edge.dependsOn.status !== "COMPLETED";
+              }) ||
+              JSON.stringify(executionItemDependencyKeys({
+                id: task.id,
+                parentTaskId: task.parentTaskId,
+                prerequisites: task.prerequisites,
+                inheritedPrerequisites: task.parentTask?.prerequisites,
+              }, tasks).sort()) !== JSON.stringify([...item.dependsOn].sort())
             );
           })
         )
@@ -3446,13 +3515,14 @@ export function registerTeamExecution(
           const tasks = await prisma.projectTask.findMany({
             where: {
               teamId: team.id, userId: team.userId,
+              parentTaskId: null,
               milestoneId: { in: sourceGraphStages(roadmapSchema.parse(current.roadmap)).map(stage => stage.id) },
             },
             include: { prerequisites: { select: { dependsOnTaskId: true, outputPort: true, inputPort: true } } },
           });
           assertSourceStageExecution(roadmapSchema.parse(current.roadmap), tasks, data.milestoneId, true);
         }
-        if (data.repository === sourceRepository && data.testBranch === "staging") {
+        if (usesSourceStaging(data)) {
           if (!data.sourceStagingSha || data.sourceStagingSha !== input.sha ||
               await branchSha(github, "staging") !== input.sha) {
             throw new ApiError(409, "SOURCE_STAGING_CHANGED", "Staging zmienił się. Przetestuj i zatwierdź jego aktualną wersję.");
@@ -3474,7 +3544,7 @@ export function registerTeamExecution(
             await tx.auditEvent.create({ data: {
               userId: team.userId, action: "SOURCE_RELEASE_APPROVED",
               targetType: "TeamExecution", targetId: id,
-              details: { sha: input.sha, repository: sourceRepository, milestoneId: step.id },
+              details: { sha: input.sha, repository: data.repository, milestoneId: step.id },
             } });
           });
           return;
@@ -4388,7 +4458,7 @@ export function registerTeamExecution(
             "TEAM_MERGE_NOT_CONFIRMED",
             "GitHub nie potwierdził scalenia etapu.",
           );
-        if (data.repository === sourceRepository && data.testBranch === "staging") {
+        if (usesSourceStaging(data)) {
           if (!pull.merge_commit_sha) throw new ApiError(409, "SOURCE_MERGE_SHA_REQUIRED", "GitHub nie zwrócił commita integracji staging.");
           data.sourceStagingSha = pull.merge_commit_sha;
           data.milestoneApproved = false;
@@ -4440,10 +4510,7 @@ export function registerTeamExecution(
         item.state = "COMPLETED";
         data.phase = "WORK";
         await prisma.$transaction(async (tx) => {
-          await tx.projectTask.update({
-            where: { id: item.taskId },
-            data: { status: "COMPLETED" },
-          });
+          await setProjectTaskWorkStatus(tx, item.taskId, "COMPLETED");
           await recordBotTaskUsage(tx, item.taskId);
         });
       } else {

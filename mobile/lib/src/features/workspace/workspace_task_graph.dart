@@ -241,7 +241,8 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
       _nodeHeaderHeight +
       math.max(task.inputs.length, task.outputs.length) * _portRowHeight +
       12 +
-      (task.description.isNotEmpty ? 48 : 0);
+      (task.description.isNotEmpty ? 48 : 0) +
+      (task.subtasks.isNotEmpty ? 28 : 0);
 
   Offset _portOffset(String taskId, String port, {required bool output}) {
     final task = _tasks.firstWhere((item) => item.id == taskId);
@@ -1019,6 +1020,94 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
     }
   }
 
+  Future<void> _manageSubtasks(WorkspaceTask task) async {
+    if (!await _prepareChange() || !mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('Subtaski: ${task.title}'),
+        content: SizedBox(
+          width: 520,
+          child: task.subtasks.isEmpty
+              ? const Text('To zadanie nie ma jeszcze subtasków.')
+              : ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final subtask in task.subtasks)
+                      ListTile(
+                        leading: CircleAvatar(
+                          child: Text(subtask.number.toString()),
+                        ),
+                        title: Text(subtask.title),
+                        subtitle: Text(
+                          '${workspaceTaskStatuses[subtask.status] ?? subtask.status}'
+                          '${subtask.botId == null ? ' · Bez przypisanego bota' : ''}',
+                        ),
+                        trailing: subtask.executionPrompt == null
+                            ? null
+                            : const Tooltip(
+                                message: 'Ma zapisany prompt wykonawczy',
+                                child: Icon(Icons.description_outlined),
+                              ),
+                      ),
+                  ],
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Zamknij'),
+          ),
+          FilledButton.icon(
+            onPressed: _saving
+                ? null
+                : () async {
+                    Navigator.pop(dialogContext);
+                    await _createSubtask(task);
+                  },
+            icon: const Icon(Icons.add),
+            label: const Text('Dodaj subtask'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _createSubtask(WorkspaceTask parent) async {
+    if (!mounted) return;
+    final draft = await showWorkspaceTaskEditor(
+      context,
+      assignees: [
+        for (final member in widget.team.members)
+          (id: member.botId, name: member.name),
+      ],
+      allowUnassigned: true,
+    );
+    if (draft == null || !mounted) return;
+    try {
+      await widget.api.request(
+        '/workspace/tasks/${parent.id}/subtasks',
+        method: 'POST',
+        data: {
+          'title': draft.title,
+          'description': draft.description,
+          'botId': draft.assigneeId.isEmpty ? null : draft.assigneeId,
+          'priority': draft.priority,
+          'estimatedMinutes': draft.estimatedMinutes,
+          'acceptanceCriteria': draft.acceptanceCriteria,
+          'fileScopes': draft.fileScopes,
+          'inputs': draft.inputs,
+          'outputs': draft.outputs,
+          'dependencyIds': draft.dependencyIds,
+        },
+      );
+      widget.onChanged();
+      await _load();
+    } on Exception catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
   Future<void> _deleteTask(WorkspaceTask task) async {
     if (task.isStart) return;
     if (!await _prepareChange() || !mounted) return;
@@ -1402,6 +1491,13 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
                       if (!task.isStart && task.status == 'TODO') ...[
                         IconButton(
                           visualDensity: VisualDensity.compact,
+                          tooltip: 'Subtaski (${task.subtasks.length})',
+                          onPressed: _saving ? null : () => _manageSubtasks(task),
+                          icon: const Icon(Icons.account_tree_outlined, size: 18),
+                          color: colors.onSurface,
+                        ),
+                        IconButton(
+                          visualDensity: VisualDensity.compact,
                           tooltip: 'Edytuj task',
                           onPressed: _saving ? null : () => _editTask(task),
                           icon: const Icon(Icons.edit_outlined, size: 18),
@@ -1483,6 +1579,17 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: colors.onSurfaceVariant),
+                  ),
+                ),
+              if (task.subtasks.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '${task.subtasks.length} subtask${task.subtasks.length == 1 ? '' : 'ów'}',
+                      style: TextStyle(color: colors.onSurfaceVariant),
+                    ),
                   ),
                 ),
             ],

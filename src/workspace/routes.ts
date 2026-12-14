@@ -28,6 +28,7 @@ import { botProfileFingerprint, getBotProfileMetricsForTemplates, botMetricSearc
 import { registerWorkspaceMaterialRoutes } from './materials.ts';
 import { registerConstructionTemplate } from './construction-template.ts';
 import { teamSchedulesSchema } from '../planning/work-calendar.ts';
+import { refreshParentTaskStatus } from './task-hierarchy.ts';
 import { assertRoadmapTaskDependencies, assertTaskMilestoneMutable, assertTeamNotCoordinated, ensureRequiredProjectRoadmap, ensureSourceTaskGraph, roadmapSchema, requiredProjectRoadmap, setProjectTaskDependencies, sourceGraphStages, sourceTaskGraphMilestoneId, taskFileScopesSchema } from './team-execution-state.ts';
 import {
   assertCustomBotAccess, chargeBotCreation, chargeBotConfigurationChange, customBotCatalog, customBotLimits,
@@ -264,6 +265,23 @@ const taskSchema = z.object({
   estimatedMinutes: z.number().int().min(1).max(10080).nullable().optional(),
   acceptanceCriteria: z.array(z.string().trim().min(1).max(700)).max(10).optional(),
   fileScopes: taskFileScopesSchema.optional(),
+  executionPrompt: z.string().trim().min(1).max(30000).nullable().optional(),
+  inputs: z.array(z.string().trim().min(1).max(100)).min(1).max(20)
+    .refine(ports => new Set(ports).size === ports.length).default(['Wejście']),
+  outputs: z.array(z.string().trim().min(1).max(100)).min(1).max(20)
+    .refine(ports => new Set(ports).size === ports.length).default(['Wyjście']),
+  dependencyIds: z.array(z.string().cuid()).max(50)
+    .refine(ids => new Set(ids).size === ids.length).default([]),
+}).strict();
+const subtaskSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  description: z.string().trim().max(5000).default(''),
+  botId: z.string().cuid().nullable().default(null),
+  priority: z.enum(['LOW', 'NORMAL', 'HIGH', 'URGENT']).default('NORMAL'),
+  estimatedMinutes: z.number().int().min(1).max(10080).nullable().optional(),
+  acceptanceCriteria: z.array(z.string().trim().min(1).max(700)).max(10).optional(),
+  fileScopes: taskFileScopesSchema.optional(),
+  executionPrompt: z.string().trim().min(1).max(30000).nullable().optional(),
   inputs: z.array(z.string().trim().min(1).max(100)).min(1).max(20)
     .refine(ports => new Set(ports).size === ports.length).default(['Wejście']),
   outputs: z.array(z.string().trim().min(1).max(100)).min(1).max(20)
@@ -2354,6 +2372,190 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
     return reply.status(201).send({ task });
   });
 
+  app.get('/api/workspace/tasks/:id/subtasks', async (request) => {
+    const userId = await authenticate(request, false);
+    const { id } = parseRequest(idSchema, request.params);
+    const parent = await prisma.projectTask.findFirst({
+      where: { id, userId, parentTaskId: null },
+      select: {
+        id: true,
+        projectId: true,
+        teamId: true,
+        milestoneId: true,
+        title: true,
+        subtasks: {
+          orderBy: [{ subtaskNumber: 'asc' }, { id: 'asc' }],
+          select: {
+            id: true, subtaskNumber: true, title: true, description: true,
+            status: true, priority: true, botId: true, milestoneId: true,
+            estimatedMinutes: true, acceptanceCriteria: true, fileScopes: true,
+            executionPrompt: true, inputs: true, outputs: true,
+            prerequisites: {
+              orderBy: { dependsOnTaskId: 'asc' },
+              select: { dependsOnTaskId: true, inputPort: true, outputPort: true },
+            },
+            runs: {
+              orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+              take: 20,
+              select: {
+                id: true, status: true, executionPrompt: true, summary: true,
+                branchName: true, baseSha: true, pushedCommitSha: true,
+                testsPassed: true, testCommand: true, testOutput: true,
+                errorCode: true, errorMessage: true, queuedAt: true,
+                startedAt: true, finishedAt: true, reviewedAt: true,
+                usageEvents: {
+                  orderBy: { occurredAt: 'asc' },
+                  select: {
+                    model: true, inputTokens: true, outputTokens: true,
+                    cacheReadTokens: true, cacheWriteTokens: true, occurredAt: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!parent) throw new ApiError(404, 'TASK_NOT_FOUND', 'Nie znaleziono zadania.');
+    return parent;
+  });
+
+  app.post('/api/workspace/tasks/:id/subtasks', async (request, reply) => {
+    const userId = await authenticate(request, true);
+    const { id } = parseRequest(idSchema, request.params);
+    const input = parseRequest(subtaskSchema, request.body);
+    const { dependencyIds, ...subtaskInput } = input;
+    const subtask = await prisma.$transaction(async tx => {
+      const initial = await tx.projectTask.findFirst({
+        where: { id, userId, parentTaskId: null },
+        select: { id: true, teamId: true },
+      });
+      if (!initial) throw new ApiError(404, 'TASK_NOT_FOUND', 'Nie znaleziono zadania nadrzędnego.');
+      if (initial.teamId) await lockTeam(tx, initial.teamId, userId);
+      await tx.$queryRaw`SELECT "id" FROM "ProjectTask" WHERE "id" = ${id} AND "userId" = ${userId} FOR UPDATE`;
+      const parent = await tx.projectTask.findFirst({
+        where: { id, userId, parentTaskId: null },
+      });
+      if (!parent) throw new ApiError(404, 'TASK_NOT_FOUND', 'Nie znaleziono zadania nadrzędnego.');
+      if (parent.isStart) {
+        throw new ApiError(409, 'TASK_START_PROTECTED', 'Węzeł Start nie może zawierać subtasków.');
+      }
+      if (!['TODO', 'BLOCKED'].includes(parent.status)) {
+        throw new ApiError(409, 'SUBTASK_PARENT_LOCKED', 'Subtaski można zmieniać tylko przed rozpoczęciem zadania nadrzędnego.');
+      }
+      await assertTeamNotCoordinated(tx, parent.teamId);
+      await assertTaskMilestoneMutable(tx, parent);
+      if (await tx.projectTask.count({ where: { parentTaskId: parent.id } }) >= 100) {
+        throw new ApiError(409, 'SUBTASK_LIMIT_REACHED', 'Zadanie może zawierać najwyżej 100 subtasków.');
+      }
+      if (input.botId && parent.teamId) {
+        const membership = await tx.teamBot.findFirst({
+          where: { teamId: parent.teamId, botId: input.botId, bot: { userId } },
+          select: { botId: true },
+        });
+        if (!membership) throw new ApiError(400, 'BOT_NOT_IN_TEAM', 'Przypisz subtask do bota z tego zespołu.');
+      }
+      if (dependencyIds.length) {
+        const siblings = await tx.projectTask.count({
+          where: { id: { in: dependencyIds }, userId, projectId: parent.projectId, parentTaskId: parent.id },
+        });
+        if (siblings !== dependencyIds.length) {
+          throw new ApiError(400, 'SUBTASK_DEPENDENCY_INVALID', 'Zależności subtasku muszą wskazywać inne subtaski tego samego zadania.');
+        }
+      }
+      const last = await tx.projectTask.findFirst({
+        where: { parentTaskId: parent.id },
+        orderBy: { subtaskNumber: 'desc' },
+        select: { subtaskNumber: true },
+      });
+      const created = await tx.projectTask.create({
+        data: {
+          ...subtaskInput,
+          userId,
+          projectId: parent.projectId,
+          teamId: parent.teamId,
+          milestoneId: parent.milestoneId,
+          parentTaskId: parent.id,
+          subtaskNumber: (last?.subtaskNumber ?? 0) + 1,
+        },
+      });
+      if (dependencyIds.length) {
+        await setProjectTaskDependencies(tx, {
+          userId, projectId: parent.projectId, taskId: created.id, dependencyIds,
+        });
+      }
+      await tx.projectTask.update({
+        where: { id: parent.id },
+        data: { updatedAt: new Date(Math.max(Date.now(), parent.updatedAt.getTime() + 1)) },
+      });
+      if (parent.teamId) {
+        const team = await tx.team.findUniqueOrThrow({ where: { id: parent.teamId } });
+        await tx.team.update({
+          where: { id: parent.teamId },
+          data: { updatedAt: new Date(Math.max(Date.now(), team.updatedAt.getTime() + 1)) },
+        });
+      }
+      await tx.auditEvent.create({
+        data: {
+          userId, action: 'SUBTASK_CREATED', targetType: 'ProjectTask',
+          targetId: created.id, details: { parentTaskId: parent.id, subtaskNumber: created.subtaskNumber },
+        },
+      });
+      return created;
+    });
+    return reply.status(201).send({ subtask });
+  });
+
+  app.delete('/api/workspace/tasks/:id/subtasks/:subtaskId', async (request, reply) => {
+    const userId = await authenticate(request, true);
+    const { id, subtaskId } = parseRequest(z.object({
+      id: z.string().cuid(),
+      subtaskId: z.string().cuid(),
+    }).strict(), request.params);
+    await prisma.$transaction(async tx => {
+      const initial = await tx.projectTask.findFirst({
+        where: { id: subtaskId, parentTaskId: id, userId },
+        select: { id: true, parentTaskId: true, teamId: true },
+      });
+      if (!initial?.parentTaskId) throw new ApiError(404, 'SUBTASK_NOT_FOUND', 'Nie znaleziono subtasku.');
+      if (initial.teamId) await lockTeam(tx, initial.teamId, userId);
+      await tx.$queryRaw`SELECT "id" FROM "ProjectTask" WHERE "id" = ${id} AND "userId" = ${userId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "ProjectTask" WHERE "id" = ${subtaskId} AND "parentTaskId" = ${id} AND "userId" = ${userId} FOR UPDATE`;
+      const subtask = await tx.projectTask.findFirst({
+        where: { id: subtaskId, parentTaskId: id, userId },
+      });
+      if (!subtask) throw new ApiError(404, 'SUBTASK_NOT_FOUND', 'Nie znaleziono subtasku.');
+      await assertTeamNotCoordinated(tx, subtask.teamId);
+      await assertTaskMilestoneMutable(tx, subtask);
+      if (subtask.status !== 'TODO' || subtask.githubStageId ||
+          await tx.taskRun.count({ where: { taskId: subtask.id } })) {
+        throw new ApiError(409, 'SUBTASK_HISTORY_PROTECTED', 'Nie można usunąć subtasku, który rozpoczął wykonanie lub ma historię.');
+      }
+      if (await tx.taskDependency.count({ where: { dependsOnTaskId: subtask.id } })) {
+        throw new ApiError(409, 'SUBTASK_HAS_DEPENDENTS', 'Najpierw zmień zależności innych subtasków.');
+      }
+      await tx.taskDependency.deleteMany({ where: { taskId: subtask.id } });
+      await tx.projectTask.delete({ where: { id: subtask.id } });
+      await refreshParentTaskStatus(tx, id);
+      const parent = await tx.projectTask.findUniqueOrThrow({ where: { id } });
+      await tx.projectTask.update({
+        where: { id },
+        data: { updatedAt: new Date(Math.max(Date.now(), parent.updatedAt.getTime() + 1)) },
+      });
+      if (subtask.teamId) {
+        const team = await tx.team.findUniqueOrThrow({ where: { id: subtask.teamId } });
+        await tx.team.update({
+          where: { id: subtask.teamId },
+          data: { updatedAt: new Date(Math.max(Date.now(), team.updatedAt.getTime() + 1)) },
+        });
+      }
+      await tx.auditEvent.create({
+        data: { userId, action: 'SUBTASK_DELETED', targetType: 'ProjectTask', targetId: subtask.id },
+      });
+    });
+    return reply.status(204).send();
+  });
+
   app.patch('/api/workspace/tasks/:id', async (request) => {
     const userId = await authenticate(request, true);
     const { id } = parseRequest(idSchema, request.params);
@@ -2364,6 +2566,9 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
       const task = await tx.projectTask.findFirst({ where: { id, userId } });
       if (!task) throw new ApiError(404, 'TASK_NOT_FOUND', 'Nie znaleziono zadania.');
       if (task.isStart) throw new ApiError(409, 'TASK_START_PROTECTED', 'Węzeł Start jest wymaganym początkiem grafu i nie można go edytować.');
+      if (task.parentTaskId && input.milestoneId !== undefined) {
+        throw new ApiError(409, 'SUBTASK_MILESTONE_INHERITED', 'Subtask dziedziczy etap po zadaniu nadrzędnym.');
+      }
       await assertTeamNotCoordinated(tx, task.teamId);
       await assertTaskMilestoneMutable(tx, task);
       if (input.milestoneId === null && task.milestoneId) {
@@ -2407,7 +2612,26 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
         }
       }
       await tx.projectTask.update({ where: { id }, data: taskUpdates });
+      if (input.milestoneId !== undefined && task.parentTaskId === null) {
+        await tx.projectTask.updateMany({
+          where: { parentTaskId: task.id },
+          data: { milestoneId: input.milestoneId },
+        });
+      }
       if (dependencyIds !== undefined) {
+        if (task.parentTaskId) {
+          const siblings = await tx.projectTask.count({
+            where: {
+              id: { in: dependencyIds },
+              userId,
+              projectId: task.projectId,
+              parentTaskId: task.parentTaskId,
+            },
+          });
+          if (siblings !== dependencyIds.length) {
+            throw new ApiError(400, 'SUBTASK_DEPENDENCY_INVALID', 'Zależności subtasku muszą wskazywać inne subtaski tego samego zadania.');
+          }
+        }
         await setProjectTaskDependencies(tx, {
           userId, projectId: task.projectId, taskId: id, dependencyIds,
         });
@@ -2430,6 +2654,10 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
       if (rows.length !== 1) throw new ApiError(404, 'TASK_NOT_FOUND', 'Nie znaleziono zadania.');
       const task = await tx.projectTask.findUniqueOrThrow({ where: { id } });
       if (task.isStart) throw new ApiError(409, 'TASK_START_PROTECTED', 'Węzeł Start jest wymaganym początkiem grafu i nie można go usunąć.');
+      if (task.parentTaskId) throw new ApiError(409, 'SUBTASK_ROUTE_REQUIRED', 'Usuń subtask przez trasę jego zadania nadrzędnego.');
+      if (await tx.projectTask.count({ where: { parentTaskId: task.id } })) {
+        throw new ApiError(409, 'TASK_HAS_SUBTASKS', 'Najpierw usuń subtaski bez historii wykonania.');
+      }
       await assertTeamNotCoordinated(tx, task.teamId);
       await assertTaskMilestoneMutable(tx, task);
       if (task.githubStageId) throw new ApiError(409, 'TASK_HAS_AGENT_STAGE', 'Zachowaj historię zadania powiązanego z etapem SDK.');

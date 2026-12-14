@@ -14,6 +14,7 @@ import { buildBotSkillKnowledgeContext } from '../../src/workspace/skill-knowled
 import { botRuntimeTemplate, readCustomElements } from '../../src/workspace/custom-bots.ts';
 import { botRepositoryAccount, botRepositoryInclude } from '../../src/workspace/bot-repository.ts';
 import { transitionSdkStage } from '../../src/workspace/sdk-stage.ts';
+import { setProjectTaskWorkStatus } from '../../src/workspace/task-hierarchy.ts';
 import { verifyRepositoryAccess } from '../../src/github/repository-access.ts';
 import { ApiError } from '../../src/http/errors.ts';
 import { discoverAccountMetadata } from './metadata.ts';
@@ -106,9 +107,7 @@ async function finishFailure(
     if (failed.count === 1) {
       const task = await tx.projectTask.findUniqueOrThrow({ where: { id: job.taskId } });
       await transitionSdkStage(tx, task, current.cancelRequested ? 'CANCELLED' : 'FAILED', job.id);
-      await tx.projectTask.updateMany({
-        where: { id: job.taskId, status: 'IN_PROGRESS' }, data: { status: 'TODO' },
-      });
+      await setProjectTaskWorkStatus(tx, job.taskId, 'TODO');
     }
   });
 }

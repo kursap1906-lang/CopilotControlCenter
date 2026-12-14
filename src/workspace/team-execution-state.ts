@@ -604,6 +604,7 @@ const itemSchema = planTaskSchema.extend({
 });
 export const executionDataSchema = z.object({
   repository: z.string(), accountId: z.string(), baseBranch: z.string(), baseSha: shaSchema,
+  isSource: z.boolean().optional(),
   testBranch: z.string(), leaderBotId: z.string(), leaderBranch: z.string(),
   leaderProvider: z.enum(['GITHUB', 'OPENAI']).default('GITHUB'),
   maintenance: z.object({
@@ -646,6 +647,34 @@ export const executionDataSchema = z.object({
 });
 export type ExecutionData = z.infer<typeof executionDataSchema>;
 export type ExecutionItem = ExecutionData['items'][number];
+
+export function usesSourceStaging(data: Pick<ExecutionData, 'isSource' | 'testBranch'>): boolean {
+  return data.testBranch === 'staging' && data.isSource !== false;
+}
+
+export function executionItemDependencyKeys(
+  task: {
+    id: string;
+    parentTaskId: string | null;
+    prerequisites: { dependsOnTaskId: string }[];
+    inheritedPrerequisites?: { dependsOnTaskId: string }[];
+  },
+  executionTasks: { id: string; parentTaskId: string | null }[],
+): string[] {
+  const keys = new Set<string>();
+  for (const { dependsOnTaskId } of [
+    ...task.prerequisites,
+    ...(task.inheritedPrerequisites ?? []),
+  ]) {
+    const childTasks = executionTasks.filter(candidate => candidate.parentTaskId === dependsOnTaskId);
+    if (childTasks.length) {
+      for (const child of childTasks) keys.add(`t-${child.id}`);
+    } else if (executionTasks.some(candidate => candidate.id === dependsOnTaskId)) {
+      keys.add(`t-${dependsOnTaskId}`);
+    }
+  }
+  return [...keys];
+}
 
 export function nextExecutionItem(items: ExecutionData['items']) {
   const completed = new Set(items.filter(item => item.state === 'COMPLETED').map(item => item.key));

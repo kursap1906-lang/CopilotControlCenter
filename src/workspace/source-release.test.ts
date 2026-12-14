@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertDeployedSourceCommit } from './source-release.ts';
+import { assertDeployedSourceCommit, executionBaseBranch } from './source-release.ts';
+
+test('execution uses Source staging or the selected project repository default branch', () => {
+  assert.equal(executionBaseBranch(true, 'main'), 'staging');
+  assert.equal(executionBaseBranch(false, 'trunk'), 'trunk');
+  assert.throws(() => executionBaseBranch(false, null), { code: 'PROJECT_DEFAULT_BRANCH_REQUIRED' });
+});
 
 test('Source promotion requires the exact clean deployed commit', async () => {
   const sha = 'a'.repeat(40);
