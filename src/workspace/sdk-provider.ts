@@ -1,10 +1,12 @@
 import type { PrismaClient, TaskRun } from '../generated/prisma/client.ts';
-import { copilotCapabilities, type CopilotProvider, type CopilotTask, type CopilotTaskRecoveryRequest, type CopilotTaskRequest } from '../github/copilot-provider.ts';
+import { copilotCapabilities, type CopilotProvider, type CopilotTask, type CopilotTaskProposalRequest, type CopilotTaskRecoveryRequest, type CopilotTaskRequest } from '../github/copilot-provider.ts';
 import { ApiError } from '../http/errors.ts';
 import { botRepositoryAccount, botRepositoryInclude } from './bot-repository.ts';
 import { taskRunnerReady } from './task-runner-health.ts';
 import { isMandatoryOpenAiLeader } from './team-leader.ts';
 import { setProjectTaskWorkStatus } from './task-hierarchy.ts';
+import { runChangesSchema } from './run-shared.ts';
+import { GitHubRepositoryProvider } from './repository-provider.ts';
 
 function taskResult(run: TaskRun): CopilotTask {
   const state = run.status === 'PR_OPENED' ? 'completed'
@@ -30,10 +32,12 @@ export class SdkCopilotProvider implements CopilotProvider {
   readonly capabilities = copilotCapabilities;
   private readonly prisma: PrismaClient;
   private readonly enabled: boolean;
+  private readonly fetcher: typeof fetch;
 
-  constructor(prisma: PrismaClient, enabled: boolean) {
+  constructor(prisma: PrismaClient, enabled: boolean, fetcher: typeof fetch = fetch) {
     this.prisma = prisma;
     this.enabled = enabled;
+    this.fetcher = fetcher;
   }
 
   async launchTask(input: CopilotTaskRequest): Promise<CopilotTask> {
@@ -85,6 +89,76 @@ export class SdkCopilotProvider implements CopilotProvider {
       throw new ApiError(404, 'SDK_RUN_NOT_FOUND', 'Nie znaleziono wykonania SDK. Historyczne zadania GitHub Agents nie są ponawiane automatycznie.');
     }
     return taskResult(run);
+  }
+
+  async publishTaskProposal(input: CopilotTaskProposalRequest): Promise<CopilotTask> {
+    const run = await this.prisma.taskRun.findUnique({
+      where: { id: input.taskId },
+      include: { task: { select: { userId: true, teamId: true, botId: true, title: true } } },
+    });
+    if (
+      !run || run.repository !== input.repository || run.userId !== input.userId ||
+      run.botId !== input.botId || run.task.userId !== input.userId ||
+      run.task.teamId !== input.teamId || run.task.botId !== input.botId ||
+      run.requestedBranch !== input.branch || run.defaultBranch !== input.baseBranch
+    ) {
+      throw new ApiError(409, 'SDK_PROPOSAL_TASK_MISMATCH', 'Wynik SDK nie odpowiada zadaniu, zespołowi lub gałęzi.');
+    }
+    if (run.status === 'PR_OPENED') return taskResult(run);
+    if (run.status !== 'AWAITING_REVIEW') {
+      throw new ApiError(409, 'SDK_PROPOSAL_NOT_READY', 'Wynik SDK nie oczekuje na publikację.');
+    }
+    if (run.testsPassed !== true) {
+      throw new ApiError(409, 'SDK_PROPOSAL_TESTS_REQUIRED', 'Wynik SDK nie zawiera potwierdzenia pomyślnych testów.');
+    }
+    if (!run.baseSha) throw new ApiError(409, 'SDK_PROPOSAL_BASE_MISSING', 'Wynik SDK nie zawiera commita bazowego.');
+    const parsed = runChangesSchema.safeParse(run.changes);
+    if (!parsed.success || !parsed.data.length) {
+      throw new ApiError(409, 'SDK_PROPOSAL_CHANGES_INVALID', 'Wynik SDK nie zawiera prawidłowych zmian.');
+    }
+    const report = parsed.data.find(change => change.path === input.reportPath);
+    if (!report || report.status === 'deleted') {
+      throw new ApiError(409, 'SDK_PROPOSAL_REPORT_REQUIRED', 'Wynik SDK nie zawiera wymaganego raportu zadania.');
+    }
+    if (parsed.data.some(change =>
+      change.path !== input.reportPath &&
+      !input.fileScopes.some(scope => change.path === scope || change.path.startsWith(`${scope}/`)),
+    )) {
+      throw new ApiError(409, 'SDK_PROPOSAL_SCOPE_CONFLICT', 'Wynik SDK zmienia pliki poza zakresem przydzielonego zadania.');
+    }
+    const repository = new GitHubRepositoryProvider(input.repository, input.accessToken, this.fetcher);
+    const { commitSha } = await repository.publishChanges({
+      branch: input.branch, baseSha: run.baseSha, taskRunId: run.id,
+      title: run.task.title, changes: parsed.data,
+    });
+    const pull = await repository.ensurePullRequest({
+      branch: input.branch, baseBranch: input.baseBranch, expectedHeadSha: commitSha,
+      title: run.task.title,
+      body: `Automatyczna propozycja zadania zespołu Copilot Control Center (run ${run.id}).\n\nTesty wykonane przez izolowanego Workera: zaliczone. Wymagany jest przegląd lidera i akceptacja właściciela etapu.`,
+    });
+    const updated = await this.prisma.$transaction(async tx => {
+      const claimed = await tx.taskRun.updateMany({
+        where: { id: run.id, status: 'AWAITING_REVIEW', testsPassed: true },
+        data: {
+          status: 'PR_OPENED', branchName: input.branch,
+          pushedCommitSha: commitSha, pullRequestUrl: pull.url,
+        },
+      });
+      if (!claimed.count) {
+        const current = await tx.taskRun.findUniqueOrThrow({ where: { id: run.id } });
+        if (current.status === 'PR_OPENED' && current.pushedCommitSha === commitSha) return current;
+        throw new ApiError(409, 'SDK_PROPOSAL_CHANGED', 'Wynik SDK został zmieniony podczas publikacji.');
+      }
+      await tx.auditEvent.create({
+        data: {
+          userId: input.userId, botId: input.botId, action: 'TASK_RUN_AUTO_PUBLISHED',
+          targetType: 'TaskRun', targetId: run.id,
+          details: { branch: input.branch, commitSha, pullRequestUrl: pull.url, files: parsed.data.length },
+        },
+      });
+      return tx.taskRun.findUniqueOrThrow({ where: { id: run.id } });
+    });
+    return taskResult(updated);
   }
 
   async findTasksForRecovery(input: CopilotTaskRecoveryRequest): Promise<CopilotTask[]> {

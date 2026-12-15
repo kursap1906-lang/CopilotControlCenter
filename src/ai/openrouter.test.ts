@@ -46,7 +46,7 @@ test('text routing retains complete context and strict schema with privacy and p
     assert.equal(body.store, false);
     assert.equal(body.truncation, 'disabled');
     assert.deepEqual(body.provider, { allow_fallbacks: true, require_parameters: true,
-      data_collection: 'deny', max_price: { prompt: 1.5, completion: 7.5 } });
+      data_collection: 'deny', max_price: { prompt: 0.825, completion: 4.125 } });
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer synthetic-key');
     assert.equal(new Headers(init?.headers).get('HTTP-Referer'), 'https://example.com');
     return Response.json(response());

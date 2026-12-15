@@ -498,13 +498,56 @@ export function registerTeamExecution(
     data: ExecutionData,
     botId: string,
     taskId: string,
+    sourceItem?: { executionId: string; item: ExecutionData["items"][number] },
   ) {
     const { accessToken } = await remote(team, botId);
-    const task = await copilotProvider.getTask({
+    let task = await copilotProvider.getTask({
       accessToken,
       repository: data.repository,
       taskId,
     });
+    if (
+      task.state === "waiting_for_user" &&
+      sourceItem &&
+      copilotProvider.publishTaskProposal
+    ) {
+      try {
+        task = await copilotProvider.publishTaskProposal({
+          accessToken,
+          botId,
+          repository: data.repository,
+          taskId,
+          userId: team.userId,
+          teamId: team.id,
+          branch: sourceItem.item.branch,
+          baseBranch:
+            data.leaderProvider === "OPENAI"
+              ? data.leaderBranch
+              : data.testBranch,
+          fileScopes: sourceItem.item.fileScopes,
+          reportPath: `.ccc/reports/${sourceItem.item.key}.json`,
+        });
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          [
+            "SDK_PROPOSAL_TESTS_REQUIRED",
+            "SDK_PROPOSAL_CHANGES_INVALID",
+            "SDK_PROPOSAL_REPORT_REQUIRED",
+            "SDK_PROPOSAL_SCOPE_CONFLICT",
+          ].includes(error.code)
+        ) {
+          await reviseItem(
+            sourceItem.executionId,
+            data,
+            sourceItem.item,
+            `Nie udało się bezpiecznie opublikować propozycji: ${error.message} Popraw wynik, uruchom testy i zachowaj zmiany w przydzielonym zakresie.`,
+          );
+          return "in_progress";
+        }
+        throw error;
+      }
+    }
     if (["failed", "timed_out", "cancelled"].includes(task.state)) {
       throw new ApiError(
         409,
@@ -608,6 +651,7 @@ export function registerTeamExecution(
     data: ExecutionData,
     item: ExecutionData["items"][number],
     instructions: string,
+    automatic = true,
     auditEvent?: {
       userId: string;
       action: string;
@@ -616,7 +660,7 @@ export function registerTeamExecution(
       details: Prisma.InputJsonValue;
     },
   ) {
-    if (item.revision >= 3 || !instructions.trim())
+    if ((automatic && (item.automatedRevisions ?? 0) >= 3) || !instructions.trim())
       throw new ApiError(
         409,
         "LEADER_REVISIONS_EXHAUSTED",
@@ -624,17 +668,30 @@ export function registerTeamExecution(
       );
     await prisma.$transaction(async (tx) => {
       await syncAttempt(tx, item, "REVISED");
+      if (item.taskIdExternal) {
+        await tx.taskRun.updateMany({
+          where: {
+            id: item.taskIdExternal,
+            taskId: item.taskId,
+            status: { in: ["AWAITING_REVIEW", "APPROVED", "PUSHED"] },
+          },
+          data: {
+            status: "REJECTED",
+            reviewedAt: new Date(),
+            errorMessage: instructions.slice(0, 2000),
+          },
+        });
+      }
       const task = await tx.projectTask.findUnique({
         where: { id: item.taskId },
         select: { executionPrompt: true },
       });
       if (!task) throw new Error("Task disappeared before revision.");
       const revision = item.revision + 1;
+      item.revisionInstructions = instructions.slice(0, 1500);
       await tx.projectTask.update({
         where: { id: item.taskId },
-        data: {
-          executionPrompt: `${task.executionPrompt ?? ""}\n\nPOPRAWKI (${revision}):\n${instructions.slice(0, 1500)}`,
-        },
+        data: { executionPrompt: item.revisionInstructions },
       });
       await setProjectTaskWorkStatus(tx, item.taskId, "TODO");
       const updatedTask = await tx.projectTask.findUniqueOrThrow({
@@ -642,7 +699,7 @@ export function registerTeamExecution(
         select: { updatedAt: true },
       });
       item.revision = revision;
-      item.description = `${item.description.slice(0, 3500)}\nPOPRAWKI LIDERA:\n${instructions.slice(0, 1500)}`;
+      if (automatic) item.automatedRevisions = (item.automatedRevisions ?? 0) + 1;
       item.branch = `${item.branch.replace(/\/attempt-\d+$/, "")}/attempt-${item.revision + 1}`;
       item.state = "PENDING";
       item.taskUpdatedAt = updatedTask.updatedAt.toISOString();
@@ -1095,8 +1152,25 @@ export function registerTeamExecution(
         );
       }
       const marker = item.submissionMarker ?? randomUUID();
+      const taskInstructions = await prisma.projectTask.findFirst({
+        where: { id: item.taskId, teamId: team.id, userId: team.userId },
+        select: { executionPrompt: true },
+      });
+      if (!taskInstructions) throw new Error("Task disappeared before SDK submission.");
+      if (item.baseExecutionPrompt === undefined) {
+        const previousRevision = taskInstructions.executionPrompt?.indexOf("\n\nPOPRAWKI (") ?? -1;
+        item.baseExecutionPrompt = previousRevision >= 0
+          ? taskInstructions.executionPrompt!.slice(0, previousRevision)
+          : item.revision > 0 ? "" : taskInstructions.executionPrompt ?? "";
+      }
       const executionPrompt = [
         `Zaakceptowane zadanie: ${item.title}\n${item.description}`,
+        ...(item.baseExecutionPrompt.trim()
+          ? [`Instrukcje zadania:\n${item.baseExecutionPrompt}`]
+          : []),
+        ...(item.revisionInstructions?.trim()
+          ? [`Aktualne instrukcje poprawki (zastępują wcześniejsze instrukcje poprawki):\n${item.revisionInstructions}`]
+          : []),
         `Zintegruj aktualną ${data.leaderBranch} bez resetu/force-push. Czytaj .ccc/reports/ poprzedników. Nie edytuj plików innych zadań poza zakresem.`,
         `Dozwolone zakresy edycji: ${item.fileScopes.length ? JSON.stringify(item.fileScopes) : "zakres zaakceptowanego zadania, praca wyłączna"}. Jedyny dodatkowy plik to .ccc/reports/${item.key}.json. Inne boty mogą pracować równolegle; nie zmieniaj ich plików.`,
         `Zapisz .ccc/reports/${item.key}.json i commituj wraz z pracą: {"summary":"wykonane prace","files":["ścieżki"],"tests":[{"command":"rzeczywista komenda","result":"passed|failed|not_run","details":"wynik"}],"handoff":"kontrakty i kontekst dla pozostałych botów","nextActions":["następne kroki"]}. Nie wymyślaj wyników testów.`,
@@ -1148,7 +1222,10 @@ export function registerTeamExecution(
       if (!item.taskIdExternal)
         throw new Error("Worker remote task ID missing.");
       if (
-        (await status(team, data, item.botId, item.taskIdExternal)) !==
+        (await status(team, data, item.botId, item.taskIdExternal, {
+          executionId: id,
+          item,
+        })) !==
         "completed"
       )
         return;
@@ -1168,11 +1245,31 @@ export function registerTeamExecution(
         item.branch,
         data.leaderBranch,
       );
-      const report = executionDataSchema.shape.items.element.shape.report
-        .unwrap()
-        .parse(
-          await readJson(github, `.ccc/reports/${item.key}.json`, item.branch),
-        );
+      let report: NonNullable<
+        z.infer<typeof executionDataSchema.shape.items.element.shape.report>
+      >;
+      try {
+        report = executionDataSchema.shape.items.element.shape.report
+          .unwrap()
+          .parse(
+            await readJson(github, `.ccc/reports/${item.key}.json`, item.branch),
+          );
+      } catch (error) {
+        if (
+          error instanceof z.ZodError ||
+          (error instanceof ApiError &&
+            ["GITHUB_NOT_FOUND", "LEADER_JSON_INVALID"].includes(error.code))
+        ) {
+          await reviseItem(
+            id,
+            data,
+            item,
+            "Raport zadania jest nieobecny lub ma nieprawidłowy format. Zapisz poprawny raport JSON w wymaganej ścieżce i ponownie uruchom testy.",
+          );
+          return;
+        }
+        throw error;
+      }
       const files = await github(
         `/pulls/${pull.number}/files?per_page=100`,
         z.array(
@@ -1183,12 +1280,15 @@ export function registerTeamExecution(
           }),
         ),
       );
-      if (files.hasNext)
-        throw new ApiError(
-          409,
-          "TEAM_REPORT_TOO_LARGE",
-          "PR przekracza zakres małego zadania. Podziel przyrost przed review.",
+      if (files.hasNext) {
+        await reviseItem(
+          id,
+          data,
+          item,
+          "PR przekracza maksymalny zakres plików. Podziel zmianę na mniejszy przyrost zgodny z przydzielonym zakresem.",
         );
+        return;
+      }
       if (
         item.fileScopes.length &&
         files.data.some((file) =>
@@ -1204,22 +1304,27 @@ export function registerTeamExecution(
           ),
         )
       ) {
-        throw new ApiError(
-          409,
-          "TEAM_FILE_SCOPE_CONFLICT",
-          "PR zmienia pliki poza przydzielonym zakresem. Nie zintegrowano zmian kolidujących z innymi botami.",
+        await reviseItem(
+          id,
+          data,
+          item,
+          "PR zmienia pliki poza przydzielonym zakresem. Usuń te zmiany i pozostaw wyłącznie pliki przydzielone temu zadaniu.",
         );
+        return;
       }
       if (
         report.files.some(
           (path) => !files.data.some((file) => file.filename === path),
         )
-      )
-        throw new ApiError(
-          409,
-          "TEAM_REPORT_FILES_INVALID",
-          "Raport podaje pliki nieobecne w PR.",
+      ) {
+        await reviseItem(
+          id,
+          data,
+          item,
+          "Raport wymienia pliki, których nie ma w PR. Zsynchronizuj listę plików raportu z rzeczywistymi zmianami i ponownie uruchom testy.",
         );
+        return;
+      }
       item.pullNumber = pull.number;
       item.headSha = pull.head.sha;
       item.report = report;
@@ -4902,7 +5007,7 @@ export function registerTeamExecution(
         delete data.milestonePull;
         delete data.milestoneSha;
         delete data.error;
-        await reviseItem(id, data, item, input.reason, {
+        await reviseItem(id, data, item, input.reason, false, {
           userId: team.userId,
           action: "SOURCE_TASK_CHANGES_REQUESTED",
           targetType: "ProjectTask",

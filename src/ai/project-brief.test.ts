@@ -2516,12 +2516,12 @@ test("web-search tool usage is included in OpenAI cost accounting and structured
     inputTokens: 1000,
     outputTokens: 100,
     cachedTokens: 100,
-    costMicros: 12115,
+    costMicros: 11164,
     webSearchCalls: 1,
   });
   assert.equal(
     analysisCostMicros(1000, 100, 100, analysisModel, 1),
-    2115 + 10000,
+    1164 + 10000,
   );
   assert.deepEqual(parseAnalysisResult(raw, projectBriefResultSchema), {
     summary: "Nowy, krótki opis projektu o odpowiedniej długości.",

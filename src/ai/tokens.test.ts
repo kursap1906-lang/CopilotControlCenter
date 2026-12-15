@@ -9,7 +9,7 @@ test('application token costs and balances always round upward to whole tokens',
   assert.equal(tokensFromMicros(1000), 1);
   assert.equal(tokensFromMicros(1n), 1);
   assert.equal(tokensFromMicros(-15n), -1);
-  assert.equal(tokensFromMicros(analysisCostMicros(1000, 100, 500)), 2);
+  assert.equal(tokensFromMicros(analysisCostMicros(2000, 100, 500)), 2);
   assert.equal(tokensFromMicros(460002n), 461);
   assert.equal(roundTokenMicrosUp(460002), 461000);
   assert.equal(roundTokenMicrosUp(461000), 461000);

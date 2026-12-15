@@ -29,13 +29,13 @@ const catalogue: Record<AnalysisModel, ModelSpec> = {
     id: economyAnalysisModel, tier: 'economy', label: 'Gemini 3.5 Flash-Lite', inputRate: 300, cachedRate: 30, outputRate: 2500,
   },
   [analysisModel]: {
-    id: analysisModel, tier: 'standard', label: 'Gemini 3.8 Flash', inputRate: 1500, cachedRate: 150, outputRate: 7500,
+    id: analysisModel, tier: 'standard', label: 'Gemini 3.8 Flash', inputRate: 825, cachedRate: 82.5, outputRate: 4125,
   },
   [advancedAnalysisModel]: {
     id: advancedAnalysisModel, tier: 'advanced', label: 'Gemini 4 Argon', inputRate: 4000, cachedRate: 200, outputRate: 20000,
   },
   [premiumAnalysisModel]: {
-    id: premiumAnalysisModel, tier: 'premium', label: 'Claude Sonnet 5.5', inputRate: 4000, cachedRate: 400, outputRate: 20000,
+    id: premiumAnalysisModel, tier: 'premium', label: 'Claude Sonnet 5.5', inputRate: 2000, cachedRate: 100, outputRate: 10000,
   },
   [complexAnalysisModel]: {
     id: complexAnalysisModel, label: 'GPT-5.4', inputRate: 2500, cachedRate: 250, outputRate: 15000,

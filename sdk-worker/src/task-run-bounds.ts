@@ -12,6 +12,18 @@ export const leaseDurationMs = runDurationMs + 60_000;
 export const maxRepositoryFiles = 500;
 export const maxRepositoryBytes = 16 * 1024 * 1024;
 export const maxToolCalls = 100;
+export const defaultTaskRunConcurrency = 2;
+export const maximumTaskRunConcurrency = 8;
+
+export function taskRunConcurrency(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = env.SDK_TASK_MAX_CONCURRENT_RUNS;
+  if (configured === undefined) return defaultTaskRunConcurrency;
+  const value = Number(configured);
+  if (!Number.isSafeInteger(value) || value < 1 || value > maximumTaskRunConcurrency) {
+    throw new Error('SDK_TASK_CONCURRENCY_INVALID');
+  }
+  return value;
+}
 
 export function checkedPath(path: string): string {
   const segments = path.split('/');

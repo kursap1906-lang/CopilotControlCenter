@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaClient, Prisma, TaskRun } from '../../src/generated/prisma/client.ts';
 import { z } from 'zod';
 import {
-  changesBetween, leaseDurationMs, maxRunEvents, runDurationMs,
+  changesBetween, leaseDurationMs, maxRunEvents, runDurationMs, taskRunConcurrency,
 } from './task-run-bounds.ts';
 import { decryptTaskCredential } from './task-run-credentials.ts';
 import { readTaskRepository } from './task-run-repository.ts';
@@ -17,16 +17,25 @@ import { transitionSdkStage } from '../../src/workspace/sdk-stage.ts';
 import { setProjectTaskWorkStatus } from '../../src/workspace/task-hierarchy.ts';
 import { TaskRunFailure } from './task-run-account.ts';
 import { openRouterGenerationCostMicros } from './task-run-openrouter.ts';
+import { sizeComplexity } from '../../src/ai/model-router.ts';
+import { selectTaskRunModel } from './task-run-models.ts';
 import {
   externalProviderIds, localToolProviderIds,
   type ExecuteServiceAdapter, type ExternalProviderId, type LocalToolProviderId,
 } from './task-run-tools.ts';
 
-export async function claimTaskRun(prisma: PrismaClient, now = new Date()): Promise<TaskRun | null> {
+export async function claimTaskRun(
+  prisma: PrismaClient,
+  now = new Date(),
+  maxConcurrentRuns = taskRunConcurrency(),
+): Promise<TaskRun | null> {
+  if (!Number.isSafeInteger(maxConcurrentRuns) || maxConcurrentRuns < 1 || maxConcurrentRuns > 8) {
+    throw new Error('SDK_TASK_CONCURRENCY_INVALID');
+  }
   return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(10626002031::bigint)`;
-    // One bounded local execution globally. Expired jobs must be cleaned, never retried.
-    if (await tx.taskRun.findFirst({ where: { status: 'RUNNING' }, select: { id: true } })) return null;
+    // Serialize only the slot allocation; executions run concurrently after the transaction commits.
+    if (await tx.taskRun.count({ where: { status: 'RUNNING' } }) >= maxConcurrentRuns) return null;
     const next = await tx.taskRun.findFirst({
       where: { status: 'QUEUED', cancelRequested: false },
       orderBy: [{ queuedAt: 'asc' }, { id: 'asc' }],
@@ -122,6 +131,7 @@ export interface ProcessTaskRunOptions {
   prisma: PrismaClient;
   encryptionKey: string;
   fetcher?: typeof fetch;
+  modelCatalogFetcher?: typeof fetch;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   executeServiceAdapter?: ExecuteServiceAdapter;
@@ -152,9 +162,10 @@ async function assertSourceRepositoryAccount(options: {
 
 export async function processTaskRun(options: ProcessTaskRunOptions): Promise<boolean> {
   const { prisma } = options;
-  if ((options.env ?? process.env).SDK_TASK_EXECUTION_ENABLED !== 'true') return false;
+  const env = options.env ?? process.env;
+  if (env.SDK_TASK_EXECUTION_ENABLED !== 'true') return false;
   options.signal?.throwIfAborted();
-  const job = await claimTaskRun(prisma);
+  const job = await claimTaskRun(prisma, new Date(), taskRunConcurrency(env));
   if (!job) return false;
   const controller = new AbortController();
   const signal = AbortSignal.any([
@@ -267,6 +278,16 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
       })) } : {}),
     });
     if (Buffer.byteLength(prompt) > 64 * 1024) throw new Error('Task context exceeded its safety limit.');
+    const modelRoute = await selectTaskRunModel('repair', sizeComplexity('repair', {
+      characters: Buffer.byteLength(prompt),
+      items: task.acceptanceCriteria.length + task.fileScopes.length + task.prerequisites.length,
+    }), { fetcher: options.modelCatalogFetcher });
+    await event(
+      `OpenRouter model route: ${modelRoute.model.id} (${modelRoute.model.tier}), ` +
+      `complexity ${modelRoute.complexity}/5; ${modelRoute.reason}; ` +
+      `current price input=${modelRoute.model.inputPricePerToken}/token, ` +
+      `output=${modelRoute.model.outputPricePerToken}/token; context=${modelRoute.model.contextLength}.`,
+    );
     const repositoryToken = decryptTaskCredential(account.encryptedAccessToken, options.encryptionKey);
     const openRouterApiKey = (options.env ?? process.env).OPENROUTER_API_KEY?.trim() ?? '';
     const assignments = bot.integrations.flatMap(assignment => {
@@ -298,7 +319,7 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
     await sandbox.start(repository.files);
     await event('Repository loaded in isolated, offline sandbox.');
     const result = await (options.sessionRunner ?? executeTaskSession)({
-      openRouterApiKey, prompt, sandbox, signal, beforeTool: check, botMaterials,
+      openRouterApiKey, model: modelRoute.model.id, prompt, sandbox, signal, beforeTool: check, botMaterials,
       onProgress: () => event('Isolated tool operation completed.'),
       ...(source ? { onUsage: async usage => {
         await prisma.$transaction(async tx => {

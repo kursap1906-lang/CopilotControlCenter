@@ -104,6 +104,7 @@ export function createTaskRunTools(options: {
         await options.onProgress();
         return JSON.stringify(result);
       } catch {
+        if (name === 'sandbox_test') options.onTests(false);
         // Never forward raw SDK, adapter, Docker, repository or credential errors.
         throw new Error('Tool rejected or sandbox safety limit reached.');
       }
@@ -153,10 +154,13 @@ export function createTaskRunTools(options: {
         await options.beforeTool();
         if (++calls > maxToolCalls) throw new Error('Tool call limit.');
         const result = await options.sandbox.request(request(schema.parse(input)));
-        options.onTests(null);
+        const verifiesTests = provider === 'flutter' && action === 'test';
+        options.onTests(verifiesTests ? true : null);
         await options.onProgress();
         return JSON.stringify(result);
       } catch {
+        if (provider === 'flutter' && action === 'test') options.onTests(false);
+        else options.onTests(null);
         throw new Error('Tool rejected or local runtime safety limit reached.');
       }
     },

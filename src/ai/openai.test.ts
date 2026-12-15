@@ -167,7 +167,7 @@ test('analysis uses a pinned economical model and identical structured context f
   assert.equal(counted.tokens, 1000);
   assert.equal(counted.maximumCostMicros, analysisCostMicros(1000, maximumOutputTokens));
   assert.deepEqual(parseAnalysisResult(raw, resultSchema), { summary: 'A page with a title.' });
-  assert.deepEqual(parseAnalysisUsage(raw), { inputTokens: 1000, outputTokens: 100, cachedTokens: 100, costMicros: 2115 });
+  assert.deepEqual(parseAnalysisUsage(raw), { inputTokens: 1000, outputTokens: 100, cachedTokens: 100, costMicros: 1164 });
 });
 
 test('licensed research excerpts use the pinned embedding model and report measured cost', async () => {
@@ -210,10 +210,10 @@ test('invalid embedding responses are treated as charge-uncertain and invalid in
 });
 
 test('microdollar accounting rounds up and includes uncached, cached and output token prices', () => {
-  assert.equal(analysisCostMicros(1, 0), 2);
-  assert.equal(analysisCostMicros(0, 1), 8);
-  assert.equal(analysisCostMicros(1000, 1000), 9000);
-  assert.equal(analysisCostMicros(1000, 1000, 1000), 7650);
+  assert.equal(analysisCostMicros(1, 0), 1);
+  assert.equal(analysisCostMicros(0, 1), 5);
+  assert.equal(analysisCostMicros(1000, 1000), 4950);
+  assert.equal(analysisCostMicros(1000, 1000, 1000), 4208);
   assert.ok(analysisCostMicros(maximumInputTokens, maximumOutputTokens) <= maximumAnalysisCostMicros);
   for (const args of [[-1, 0, 0], [0, -1, 0], [0, 0, 1], [1.5, 0, 0], [maximumInputTokens + 1, 0, 0], [0, maximumPolicyOutputTokens + 1, 0], [NaN, 0, 0]]) {
     assert.throws(() => analysisCostMicros(args[0], args[1], args[2]), { code: 'OPENAI_USAGE_INVALID' });
@@ -349,7 +349,7 @@ test('incomplete, refused, tool, ambiguous and schema-invalid outputs never beco
 
 test('usage is accounted separately even when a paid generation produces an invalid result', () => {
   const raw = { ...result(), status: 'incomplete' };
-  assert.equal(parseAnalysisUsage(raw).costMicros, 2115);
+  assert.equal(parseAnalysisUsage(raw).costMicros, 1164);
   assert.throws(() => parseAnalysisResult(raw, resultSchema));
   for (const value of [
     {}, { ...result(), model: 'other' }, { ...result(), usage: null },
@@ -375,7 +375,7 @@ test('invalid plans report the rejected field instead of a generic format error'
 test('exhausted output budget is explicit and still charged from reported usage', () => {
   const raw = { ...result(), status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   assert.throws(() => parseAnalysisResult(raw, resultSchema), { code: 'OPENAI_OUTPUT_LIMIT' });
-  assert.equal(parseAnalysisUsage(raw).costMicros, 2115);
+  assert.equal(parseAnalysisUsage(raw).costMicros, 1164);
 });
 
 test('zero-token structured output rejection is not reported as an exhausted token or dollar budget', () => {

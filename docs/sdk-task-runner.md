@@ -7,11 +7,15 @@ linked GitHub account authorizes both repository operations and SDK sessions.
 The team leader stays on OpenAI.
 
 The local runner executes `TaskRun` work in a disposable, offline Docker
-container. It saves proposed file changes for manual review; it does not push
-branches, open pull requests, or merge changes.
-After an owner approves an uncoordinated run, the API publishes the reviewed
-changes to a separate branch. Opening a pull request and merging remain separate
-actions; team-coordinated runs continue through the leader's review flow.
+container. The worker stores proposed file changes; it never pushes branches,
+opens pull requests, or merges changes.
+For uncoordinated runs, an owner must approve the result before the API publishes
+it to a separate branch. For team-coordinated Source work, the trusted API
+publishes a tested proposal only after validating its assigned file scope and
+required report, then opens or recovers its pull request idempotently. The
+leader still reviews the pull request, and the owner acceptance gate remains
+required before stage completion. GitHub credentials stay in the trusted API
+process, not the SDK session or sandbox.
 Inference uses the platform's central OpenRouter key through the SDK's supported
 BYOK provider. A project's GitHub account is used only for repository access;
 it does not need a GitHub Copilot subscription or quota.
@@ -53,10 +57,13 @@ the API container or the sandbox.
    defaults to `false`; the API will not queue work unless the worker version
    and heartbeat are valid.
 
-The worker claims one task at a time. It stops accepting work when the flag is
-disabled and marks its heartbeat stale on shutdown. Monitor the process exit
-status and the runner heartbeat; task failures intentionally expose only
-generic error codes.
+The worker claims up to `SDK_TASK_MAX_CONCURRENT_RUNS` tasks in parallel
+(default `2`, maximum `8`). The limit is shared by the database claim path;
+per-project/team/user/bot quotas and distinct heartbeat identities for multiple
+worker processes are not yet implemented. It stops accepting work when the flag
+is disabled and marks its heartbeat stale on shutdown. Monitor the process exit
+status and runner heartbeat; task failures intentionally expose only generic
+error codes.
 
 ## Prepared skill references
 

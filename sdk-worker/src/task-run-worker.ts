@@ -9,6 +9,7 @@ import { DockerTaskSandbox } from './task-run-sandbox.ts';
 import {
   heartbeatIntervalMs, taskRunnerVersion,
 } from '../../src/workspace/task-runner-health.ts';
+import { taskRunConcurrency } from './task-run-bounds.ts';
 export {
   heartbeatIntervalMs, heartbeatStaleAfterMs, taskRunnerReady, taskRunnerVersion,
 } from '../../src/workspace/task-runner-health.ts';
@@ -92,6 +93,7 @@ export async function runTaskRunWorker(options: ProcessTaskRunOptions & {
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }): Promise<void> {
   const env = options.env ?? process.env;
+  const concurrency = taskRunConcurrency(env);
   const controller = new AbortController();
   const signal = AbortSignal.any([options.signal, controller.signal]);
   let state: 'ready' | 'stale' | 'disabled' = 'stale';
@@ -99,6 +101,8 @@ export async function runTaskRunWorker(options: ProcessTaskRunOptions & {
   let heartbeatPending: Promise<unknown> = Promise.resolve();
   let refreshing = false;
   let executableToolCapabilities: string[] = [];
+  const jobs = new Set<Promise<void>>();
+  let jobFailure: unknown;
   const heartbeat = () => {
     const data = {
       capabilities: state === 'ready' ? ['task-run:ready', ...executableToolCapabilities] : [`task-run:${state}`],
@@ -141,11 +145,27 @@ export async function runTaskRunWorker(options: ProcessTaskRunOptions & {
           await heartbeat();
         }
         await (options.reap ?? reapExpiredTaskRun)(options.prisma);
-        await (options.processJob ?? processTaskRun)({ ...options, env, signal });
+        while (jobs.size < concurrency && !jobFailure) {
+          let job: Promise<void>;
+          job = Promise.resolve()
+            .then(() => (options.processJob ?? processTaskRun)({ ...options, env, signal }))
+            .then(() => {})
+            .catch(error => {
+              jobFailure ??= error;
+              controller.abort();
+            })
+            .finally(() => jobs.delete(job));
+          jobs.add(job);
+        }
+        if (jobFailure) throw jobFailure;
       }
       await sleep(2000, signal);
     }
   } catch (error) {
+    if (jobFailure) {
+      if (!options.signal.aborted) throw new Error('SDK_TASK_WORKER_STOPPED', { cause: jobFailure });
+      return;
+    }
     if (!options.signal.aborted) {
       if (error instanceof Error && /^SDK_[A-Z_]+$/.test(error.message)) throw error;
       if (error instanceof Error && error.name === 'TimeoutError') {
@@ -157,6 +177,7 @@ export async function runTaskRunWorker(options: ProcessTaskRunOptions & {
     state = 'stale';
     controller.abort();
     if (timer) clearInterval(timer);
+    await Promise.allSettled([...jobs]);
     await heartbeat();
   }
 }

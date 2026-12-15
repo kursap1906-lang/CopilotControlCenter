@@ -5,7 +5,7 @@ import type { PrismaClient, TaskRun } from '../../src/generated/prisma/client.ts
 import { encryptSecret } from '../../src/security/secrets.ts';
 import type { Tool } from '@github/copilot-sdk';
 import {
-  changesBetween, checkedFile, checkedPath, maxFileBytes, maxTotalBytes,
+  changesBetween, checkedFile, checkedPath, maxFileBytes, maxTotalBytes, taskRunConcurrency,
 } from './task-run-bounds.ts';
 import { decryptTaskCredential } from './task-run-credentials.ts';
 import { claimTaskRun, processTaskRun, reapExpiredTaskRun } from './task-run-jobs.ts';
@@ -35,6 +35,17 @@ function encryptedToken() {
   return `v1.${iv.toString('base64url')}.${cipher.getAuthTag().toString('base64url')}.${ciphertext.toString('base64url')}`;
 }
 const encryptedServiceConfiguration = encryptSecret(JSON.stringify(serviceConfiguration), encryptionKey);
+const modelCatalogFetcher: typeof fetch = async () => Response.json({
+  data: [{
+    id: 'google/gemini-3.8-flash',
+    name: 'Google: Gemini 3.8 Flash',
+    context_length: 1_048_576,
+    architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+    pricing: { prompt: '0.000000825', completion: '0.000004125' },
+    supported_parameters: ['tools', 'tool_choice'],
+    endpoints: ['/api/v1/chat/completions'],
+  }],
+});
 
 test('SDK usage captures model metrics without turning missing values into zero', () => {
   const event = {
@@ -169,6 +180,8 @@ function fakeDatabase(template: unknown = null, source = false) {
   const database = {
     $queryRaw: async () => [],
     taskRun: {
+      count: async ({ where }: { where: { status: string } }) =>
+        (state.running ? 1 : 0) + (state.run.status === where.status ? 1 : 0),
       findFirst: async ({ where }: { where: Record<string, unknown> }) => {
         if (state.running && where.status === 'RUNNING') return { id: 'other' };
         return matches(where) ? { ...state.run } : null;
@@ -218,7 +231,7 @@ function fakeDatabase(template: unknown = null, source = false) {
   return { database, state };
 }
 
-test('claim is serialized, conditional, ordered, leased and never steals active runs', async () => {
+test('claim is serialized, conditional, ordered, leased and bounded by shared concurrency', async () => {
   const { database, state } = fakeDatabase();
   const now = new Date();
   const job = await claimTaskRun(database, now);
@@ -236,8 +249,18 @@ test('claim is serialized, conditional, ordered, leased and never steals active 
   state.loseClaim = true;
   assert.equal(await claimTaskRun(database), null);
   state.loseClaim = false;
+  state.run.status = 'QUEUED';
   state.running = true;
-  assert.equal(await claimTaskRun(database), null);
+  assert.equal((await claimTaskRun(database))?.status, 'RUNNING');
+  assert.equal(await claimTaskRun(database, new Date(), 2), null);
+});
+
+test('task run concurrency is bounded and invalid configuration fails explicitly', () => {
+  assert.equal(taskRunConcurrency({}), 2);
+  assert.equal(taskRunConcurrency({ SDK_TASK_MAX_CONCURRENT_RUNS: '4' }), 4);
+  for (const value of ['0', '9', '1.5', 'not-a-number']) {
+    assert.throws(() => taskRunConcurrency({ SDK_TASK_MAX_CONCURRENT_RUNS: value }), /SDK_TASK_CONCURRENCY_INVALID/);
+  }
 });
 
 test('expired SDK leases are reaped as failed and are never automatically retried', async () => {
@@ -299,6 +322,7 @@ test('injected execution records proposals only after cleanup; events contain no
     prisma: database, encryptionKey, env: {
       SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
     },
+    modelCatalogFetcher,
     fetcher: async input => {
       const id = new URL(String(input)).searchParams.get('id');
       return Response.json({ data: { id, model: 'google/gemini-3.8-flash', total_cost: 0.000123 } });
@@ -311,6 +335,7 @@ test('injected execution records proposals only after cleanup; events contain no
     sessionRunner: async (input) => {
       assert.equal('token' in input, false);
       assert.equal(input.openRouterApiKey, 'synthetic-openrouter-key');
+      assert.equal(input.model, 'google/gemini-3.8-flash');
       const { botInstructions } = JSON.parse(input.prompt);
       assert.match(botInstructions, /Pakiety: role:3d-modeler, skill:blender, skill:low-poly-modeling/);
       assert.match(botInstructions, /Pakiet skilla: low-poly-modeling/);
@@ -390,6 +415,7 @@ test('Source execution uses the central provider without requiring Copilot quota
     prisma: database, encryptionKey, env: {
       SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
     },
+    modelCatalogFetcher,
     repositoryReader: async (input) => {
       assert.equal(input.token, token);
       return { baseSha: 'a'.repeat(40), files: [] };
@@ -423,6 +449,7 @@ test('Source execution fails closed when the configured GitHub account changes',
     prisma: database, encryptionKey, env: {
       SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
     },
+    modelCatalogFetcher,
     repositoryReader: async () => {
       repositoryRead = true;
       return { baseSha: 'a'.repeat(40), files: [] };
@@ -453,6 +480,7 @@ test('cancellation and secret-bearing output never become reviewable results', a
       prisma: database, encryptionKey, env: {
         SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
       },
+      modelCatalogFetcher,
       repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [] }),
       sandboxFactory: () => ({
         start: async () => {}, request: async () => ({}), snapshot: async () => [file('leak', token)],
@@ -475,6 +503,7 @@ test('configured service credentials are rejected from proposed repository chang
     prisma: database, encryptionKey, env: {
       SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
     },
+    modelCatalogFetcher,
     repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [] }),
     sandboxFactory: () => ({
       start: async () => {}, request: async () => ({}),
@@ -494,6 +523,7 @@ test('lease loss cannot publish results and cleanup failure cannot release capac
       prisma: database, encryptionKey, env: {
         SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
       },
+      modelCatalogFetcher,
       repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [] }),
       sandboxFactory: () => ({
         start: async () => {}, request: async () => ({}), snapshot: async () => [],
@@ -633,6 +663,29 @@ test('assigned local runtimes expose only sandboxed operations and dynamic capab
   assert.ok(!taskRunToolCapabilities(disabled).includes('provider:python'));
 });
 
+test('Flutter test results gate TaskRun publication and report failures explicitly', async () => {
+  const results: Array<boolean | null> = [];
+  const tools = createTaskRunTools({
+    sandbox: { request: async () => ({ output: 'All tests passed.' }) },
+    assignments: [{ provider: 'flutter', connectionId: 'flutter', enabled: true, configuration: { enabled: true } }],
+    beforeTool: async () => {}, onProgress: async () => {}, onTests: passed => results.push(passed),
+  });
+  const flutterTest = tools.find(tool => tool.name === 'flutter_test');
+  assert.ok(flutterTest);
+  await invoke(flutterTest, { path: 'test/widget_test.dart' });
+  assert.deepEqual(results, [true]);
+
+  const failingTools = createTaskRunTools({
+    sandbox: { request: async () => { throw new Error('test failed'); } },
+    assignments: [{ provider: 'flutter', connectionId: 'flutter', enabled: true, configuration: { enabled: true } }],
+    beforeTool: async () => {}, onProgress: async () => {}, onTests: passed => results.push(passed),
+  });
+  const failingTest = failingTools.find(tool => tool.name === 'flutter_test');
+  assert.ok(failingTest);
+  await assert.rejects(invoke(failingTest, { path: 'test/widget_test.dart' }));
+  assert.deepEqual(results, [true, false]);
+});
+
 test('repository broker pins commit/blobs, bounds responses and rejects network redirects and links', async () => {
   const bytes = Buffer.from('source');
   const hash = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
@@ -672,7 +725,7 @@ test('heartbeat signals are ready only for fresh, explicitly ready local worker'
     await runTaskRunWorker({
       prisma: {} as PrismaClient, encryptionKey, signal: controller.signal,
       env: {
-        SDK_TASK_EXECUTION_ENABLED: String(enabled),
+        SDK_TASK_EXECUTION_ENABLED: String(enabled), SDK_TASK_MAX_CONCURRENT_RUNS: '1',
         OPENROUTER_API_KEY: enabled ? 'synthetic-openrouter-key' : '',
       },
       heartbeat: { upsert: async ({ create }) => { snapshots.push(create); } },

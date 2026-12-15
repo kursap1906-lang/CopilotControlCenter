@@ -66,6 +66,19 @@ export type CopilotTaskRecoveryRequest = Pick<
   createdAfter: string;
 };
 
+export type CopilotTaskProposalRequest = Pick<
+  CopilotTaskRequest,
+  'accessToken' | 'botId' | 'repository'
+> & {
+  taskId: string;
+  userId: string;
+  teamId: string;
+  branch: string;
+  baseBranch: string;
+  fileScopes: string[];
+  reportPath: string;
+};
+
 export class GitHubCopilotApiError extends Error {
   readonly statusCode: number;
   readonly code: string;
@@ -83,6 +96,7 @@ export interface CopilotProvider {
   launchTask(request: CopilotTaskRequest): Promise<CopilotTask>;
   getTask(request: Pick<CopilotTaskRequest, 'accessToken' | 'repository'> & { taskId: string }): Promise<CopilotTask>;
   findTasksForRecovery?(request: CopilotTaskRecoveryRequest): Promise<CopilotTask[]>;
+  publishTaskProposal?(request: CopilotTaskProposalRequest): Promise<CopilotTask>;
 }
 
 function repositoryPath(repository: string): string {

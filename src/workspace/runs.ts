@@ -11,6 +11,7 @@ import { taskRunnerReady } from './task-runner-health.ts';
 import { botRepositoryAccount, botRepositoryInclude } from './bot-repository.ts';
 import { transitionSdkStage } from './sdk-stage.ts';
 import { setProjectTaskWorkStatus } from './task-hierarchy.ts';
+import { GitHubRepositoryProvider } from './repository-provider.ts';
 
 const idSchema = z.object({ id: z.string().cuid() }).strict();
 const listSchema = z.object({ taskId: z.string().cuid().optional() }).strict();
@@ -263,46 +264,11 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
       throw new ApiError(401, 'GITHUB_REAUTH_REQUIRED', 'Połącz ponownie integrację GitHub projektu.');
     }
     const token = decryptSecret(botRepositoryAccount(run.bot).encryptedAccessToken, options.encryptionKey());
-    return {
-      run,
-      headers: {
-        accept: 'application/vnd.github+json',
-        authorization: `Bearer ${token}`,
-        'x-github-api-version': '2022-11-28',
-        'content-type': 'application/json',
-      },
-      api: `https://api.github.com/repos/${run.repository.split('/').map(encodeURIComponent).join('/')}`,
-    };
-  };
-
-  async function github(
-    url: string, headers: Record<string, string>, method: string, body: unknown,
-  ): Promise<Record<string, unknown>> {
-    const response = await fetcher(url, {
-      method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
-    });
-    if (response.status === 401 || response.status === 403 || response.status === 404) {
-      throw new ApiError(502, 'GITHUB_PERMISSION_DENIED', 'GitHub odmówił zapisu. Konto potrzebuje uprawnień zapisu do repozytorium.');
-    }
-    if (response.status === 422) {
-      throw new ApiError(409, 'GITHUB_REJECTED', 'GitHub odrzucił żądanie (np. gałąź już istnieje).');
-    }
-    if (!response.ok) throw new ApiError(502, 'GITHUB_REQUEST_FAILED', `GitHub zwrócił błąd HTTP ${response.status}.`);
-    const parsed: unknown = await response.json();
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new ApiError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub zwrócił nieprawidłową odpowiedź.');
-    }
-    return parsed as Record<string, unknown>;
-  }
-  const sha = (value: unknown): string => {
-    if (typeof value !== 'string' || !/^[0-9a-f]{40}$/.test(value)) {
-      throw new ApiError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub zwrócił nieprawidłowy identyfikator.');
-    }
-    return value;
+    return { run, repository: new GitHubRepositoryProvider(run.repository, token, fetcher) };
   };
 
   async function pushApprovedRun(id: string, userId: string, completeTask: boolean) {
-    const { run, headers, api } = await githubHeaders(id, userId);
+    const { run, repository } = await githubHeaders(id, userId);
     if (run.status !== 'APPROVED') {
       throw new ApiError(409, 'RUN_NOT_APPROVED', 'Najpierw zatwierdź wynik uruchomienia.');
     }
@@ -317,39 +283,9 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
     });
     if (claim.count !== 1) throw new ApiError(409, 'RUN_CHANGED_CONCURRENTLY', 'Uruchomienie zostało zmienione. Odśwież widok.');
     try {
-      const base = await fetcher(`${api}/git/commits/${run.baseSha}`, { headers, signal: AbortSignal.timeout(30_000) });
-      if (!base.ok) throw new ApiError(502, 'GITHUB_REQUEST_FAILED', 'Nie udało się odczytać commita bazowego.');
-      const baseJson = await base.json() as { tree?: { sha?: unknown } };
-      const baseTree = sha(baseJson.tree?.sha);
-      const entries: Record<string, unknown>[] = [];
-      for (const change of parsed.data) {
-        const mode = change.executable ? '100755' : '100644';
-        if (change.status === 'deleted') {
-          entries.push({ path: change.path, mode, type: 'blob', sha: null });
-          continue;
-        }
-        const blob = await github(`${api}/git/blobs`, headers, 'POST', {
-          content: change.contentBase64, encoding: 'base64',
-        });
-        entries.push({ path: change.path, mode, type: 'blob', sha: sha(blob.sha) });
-      }
-      const tree = await github(`${api}/git/trees`, headers, 'POST', { base_tree: baseTree, tree: entries });
-      const commit = await github(`${api}/git/commits`, headers, 'POST', {
-        message: `${run.task.title}\n\nPrepared by Copilot Control Center run ${run.id} after manual review.`,
-        tree: sha(tree.sha), parents: [run.baseSha],
+      const { commitSha } = await repository.publishChanges({
+        branch, baseSha: run.baseSha, taskRunId: run.id, title: run.task.title, changes: parsed.data,
       });
-      const commitSha = sha(commit.sha);
-      const existing = await fetcher(`${api}/git/ref/heads/${branch}`, { headers, signal: AbortSignal.timeout(30_000) });
-      if (existing.status === 404) {
-        await github(`${api}/git/refs`, headers, 'POST', { ref: `refs/heads/${branch}`, sha: commitSha });
-      } else {
-        if (!existing.ok) throw new ApiError(502, 'GITHUB_REQUEST_FAILED', 'Nie udało się sprawdzić gałęzi roboczej.');
-        const current = z.object({ object: z.object({ sha: z.string() }) }).parse(await existing.json());
-        if (current.object.sha !== run.baseSha) {
-          throw new ApiError(409, 'RUN_BRANCH_CHANGED', 'Gałąź zmieniła się od wykonania zadania. Nie nadpisano historii.');
-        }
-        await github(`${api}/git/refs/heads/${branch}`, headers, 'PATCH', { sha: commitSha, force: false });
-      }
       await prisma.$transaction(async (tx) => {
         await tx.taskRun.update({ where: { id }, data: { pushedCommitSha: commitSha } });
         await tx.auditEvent.create({
@@ -404,23 +340,22 @@ export function registerTaskRunRoutes(app: FastifyInstance, options: {
   app.post('/api/workspace/runs/:id/pull-request', async (request) => {
     const userId = await authenticate(request, true);
     const { id } = parseRequest(idSchema, request.params);
-    const { run, headers, api } = await githubHeaders(id, userId);
+    const { run, repository } = await githubHeaders(id, userId);
     if (run.status !== 'PUSHED' || !run.branchName) {
       throw new ApiError(409, 'RUN_NOT_PUSHED', 'Najpierw wypchnij zatwierdzoną gałąź.');
     }
+    if (!run.pushedCommitSha) throw new ApiError(409, 'RUN_COMMIT_MISSING', 'Brak commita zadania do otwarcia Pull Request.');
     const claim = await prisma.taskRun.updateMany({ where: { id, userId, status: 'PUSHED' }, data: { status: 'PR_OPENED' } });
     if (claim.count !== 1) throw new ApiError(409, 'RUN_CHANGED_CONCURRENTLY', 'Uruchomienie zostało zmienione. Odśwież widok.');
     try {
-      const pull = await github(`${api}/pulls`, headers, 'POST', {
+      const pull = await repository.ensurePullRequest({
         title: run.task.title,
-        head: run.branchName,
-        base: run.defaultBranch,
+        branch: run.branchName,
+        baseBranch: run.defaultBranch,
+        expectedHeadSha: run.pushedCommitSha,
         body: `Wynik zadania wykonanego przez bota i zatwierdzony ręcznie w Copilot Control Center (run ${run.id}).\n\nTesty wykonane przez serwer: ${run.testsPassed === true ? 'zaliczone' : 'niezaliczone/niepotwierdzone'}.`,
       });
-      const url = pull.html_url;
-      if (typeof url !== 'string' || !url.startsWith('https://github.com/')) {
-        throw new ApiError(502, 'GITHUB_RESPONSE_INVALID', 'GitHub zwrócił nieprawidłowy adres PR.');
-      }
+      const url = pull.url;
       await prisma.taskRun.update({ where: { id }, data: { pullRequestUrl: url } });
       await prisma.auditEvent.create({
         data: { userId, botId: run.botId, action: 'TASK_RUN_PR_OPENED', targetType: 'TaskRun', targetId: id, details: { url } },

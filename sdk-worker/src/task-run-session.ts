@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { analysisModel } from '../../src/ai/models.ts';
+import type { AnalysisModel } from '../../src/ai/models.ts';
 import { createTaskRunTools, type BotToolAssignment, type ExecuteServiceAdapter } from './task-run-tools.ts';
 import { runDurationMs } from './task-run-bounds.ts';
 import type { TaskSandbox } from './task-run-sandbox.ts';
@@ -11,6 +11,7 @@ import type { CustomBotElement } from '../../src/workspace/custom-bots.ts';
 
 export interface TaskSessionInput {
   openRouterApiKey: string;
+  model: AnalysisModel;
   prompt: string;
   sandbox: TaskSandbox;
   assignments: BotToolAssignment[];
@@ -91,7 +92,7 @@ export async function executeTaskSession(options: TaskSessionInput): Promise<Tas
       await selected.start();
       options.signal.throwIfAborted();
       const session = await selected.createSession({
-        model: analysisModel,
+        model: options.model,
         provider: {
           type: 'openai',
           baseUrl: 'https://openrouter.ai/api/v1',

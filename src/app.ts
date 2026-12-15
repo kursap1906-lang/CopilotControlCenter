@@ -607,7 +607,7 @@ export function createApp(options: {
   const { prisma, config } = options;
   const fetcher = options.fetcher ?? fetch;
   const aiFetcher = createOpenRouterFetch(fetcher, config.APP_ORIGIN);
-  const copilotProvider = options.copilotProvider ?? new SdkCopilotProvider(prisma, config.SDK_TASK_EXECUTION_ENABLED);
+  const copilotProvider = options.copilotProvider ?? new SdkCopilotProvider(prisma, config.SDK_TASK_EXECUTION_ENABLED, fetcher);
   const pdfExtractor = options.pdfExtractor ?? extractPdfText;
   const encryptionKey = () => optionalEncryptionKey(config);
   const webRoot = options.webRoot ?? resolve(process.cwd(), 'web');

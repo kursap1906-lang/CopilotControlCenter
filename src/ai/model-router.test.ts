@@ -112,12 +112,12 @@ test('work reserved before it runs gets the cheapest model that fits its size an
 });
 
 test('OpenRouter models use bounded reservation rates and historical jobs retain their rates', () => {
-  assert.equal(analysisCostMicros(1000, 100, 100, analysisModel), 2115);
+  assert.equal(analysisCostMicros(1000, 100, 100, analysisModel), 1164);
   assert.equal(analysisCostMicros(1000, 100, 100, complexAnalysisModel), 3_775);
   assert.equal(modelCostMicros('gpt-5.4-mini-2026-03-17', 900, 100, 100), 1133);
   assert.equal(modelCostMicros(ceilingAnalysisModel, 0, 0, 1_000_000), 20_000_000);
   assert.equal(modelCostMicros(economyAnalysisModel, 1_000_000, 0, 0), 300_000);
-  assert.equal(modelCostMicros(premiumAnalysisModel, 0, 0, 1_000_000), 20_000_000);
+  assert.equal(modelCostMicros(premiumAnalysisModel, 0, 0, 1_000_000), 10_000_000);
   assert.ok(modelCostMicros(economyAnalysisModel, 5000, 0, 1000) < modelCostMicros(analysisModel, 5000, 0, 1000));
   assert.ok(modelCostMicros(analysisModel, 5000, 0, 1000) < modelCostMicros(premiumAnalysisModel, 5000, 0, 1000));
   assert.throws(() => modelCostMicros('gpt-unknown', 1, 0, 1), /Unpriced/);

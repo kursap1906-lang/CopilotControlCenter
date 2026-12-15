@@ -623,6 +623,8 @@ const itemSchema = planTaskSchema.extend({
     acceptedAt: z.iso.datetime(),
   }).strict().optional(),
   reviewDecision: z.enum(['approve', 'owner']).optional(), reviewReason: z.string().optional(),
+  baseExecutionPrompt: z.string().max(30000).optional(),
+  revisionInstructions: z.string().max(1500).optional(),
   reviewRequestKey: z.uuid().optional(),
   submissionMarker: z.uuid().optional(),
   submissionStartedAt: z.iso.datetime().optional(),
@@ -633,6 +635,7 @@ const itemSchema = planTaskSchema.extend({
   taskUpdatedAt: z.iso.datetime().optional(),
   attemptRecordId: z.string().cuid().optional(),
   revision: z.number().int().nonnegative().default(0),
+  automatedRevisions: z.number().int().min(0).max(3).optional(),
   fileScopes: taskFileScopesSchema,
   report: z.object({
     summary: z.string().min(1).max(5000),
