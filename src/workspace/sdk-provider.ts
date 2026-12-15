@@ -1,5 +1,5 @@
 import type { PrismaClient, TaskRun } from '../generated/prisma/client.ts';
-import { copilotCapabilities, type CopilotProvider, type CopilotTask, type CopilotTaskRequest } from '../github/copilot-provider.ts';
+import { copilotCapabilities, type CopilotProvider, type CopilotTask, type CopilotTaskRecoveryRequest, type CopilotTaskRequest } from '../github/copilot-provider.ts';
 import { ApiError } from '../http/errors.ts';
 import { botRepositoryAccount, botRepositoryInclude } from './bot-repository.ts';
 import { taskRunnerReady } from './task-runner-health.ts';
@@ -14,6 +14,14 @@ function taskResult(run: TaskRun): CopilotTask {
     : run.status === 'QUEUED' ? 'queued' : 'in_progress';
   return {
     id: run.id, state,
+    created_at: run.createdAt.toISOString(),
+    sessions: [{
+      id: run.id,
+      state,
+      created_at: run.createdAt.toISOString(),
+      ...(run.requestedBranch ? { head_ref: run.requestedBranch } : {}),
+      ...(run.executionPrompt ? { prompt: run.executionPrompt } : {}),
+    }],
     ...(run.pullRequestUrl ? { html_url: run.pullRequestUrl } : {}),
   };
 }
@@ -77,5 +85,27 @@ export class SdkCopilotProvider implements CopilotProvider {
       throw new ApiError(404, 'SDK_RUN_NOT_FOUND', 'Nie znaleziono wykonania SDK. Historyczne zadania GitHub Agents nie są ponawiane automatycznie.');
     }
     return taskResult(run);
+  }
+
+  async findTasksForRecovery(input: CopilotTaskRecoveryRequest): Promise<CopilotTask[]> {
+    const runs = await this.prisma.taskRun.findMany({
+      where: {
+        repository: input.repository,
+        requestedBranch: input.headBranch,
+        createdAt: { gte: new Date(input.createdAfter) },
+        ...(input.marker
+          ? { executionPrompt: { contains: input.marker } }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 101,
+    });
+    if (runs.length > 100)
+      throw new ApiError(
+        409,
+        'GITHUB_AGENT_TASK_SEARCH_INCOMPLETE',
+        'Wyszukiwanie odzyskiwania zwróciło zbyt wiele zadań.',
+      );
+    return runs.map(taskResult);
   }
 }

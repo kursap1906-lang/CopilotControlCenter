@@ -36,4 +36,4 @@ jobs:
       - working-directory: mobile
         run: flutter pub get
       - working-directory: mobile
-        run: flutter test test/workspace_admin_page_test.dart test/live_workspace_projects_test.dart test/live_workspace_teams_test.dart
+        run: flutter test test/workspace_status_test.dart test/workspace_admin_page_test.dart test/live_workspace_projects_test.dart test/live_workspace_teams_test.dart

@@ -255,13 +255,10 @@ test('materials coverage reflects configured and complete role and skill package
   }), 67);
 });
 
-test('invalid legacy templates do not break coverage metrics', async () => {
+test('unconfigured legacy templates do not break coverage metrics or task preparation', async () => {
   const invalidTemplate = {};
   assert.equal(await getBotMaterialsCoverage(invalidTemplate), 0);
-  await assert.rejects(
-    buildBotSkillKnowledgeContext(invalidTemplate),
-    { message: 'BOT_KNOWLEDGE_TEMPLATE_INVALID' },
-  );
+  assert.equal(await buildBotSkillKnowledgeContext(invalidTemplate), '');
 });
 
 test('every role can resolve its catalog guide and compatible skill packages', async () => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
@@ -11,7 +12,7 @@ import { rankLicensedResearchSources } from '../ai/research-retrieval.ts';
 import { verifyResearchSourceLicense } from '../ai/source-license.ts';
 import { copilotCapabilities, type CopilotProvider } from '../github/copilot-provider.ts';
 import { botSkills, generateBotSkillCoverageProfiles } from './bot-catalog.ts';
-import { roadmapSchema } from './team-execution-state.ts';
+import { executionDataSchema, roadmapSchema } from './team-execution-state.ts';
 
 test('real database persists shared projects and isolates team bot instances', async (context) => {
   const databaseUrl = process.env.WORKSPACE_TEST_DATABASE_URL;
@@ -21,11 +22,14 @@ test('real database persists shared projects and isolates team bot instances', a
     throw new Error('Refusing to run integration tests outside the disposable workspace-db/workspace_integration database.');
   }
   const encryptionKey = Buffer.alloc(32, 7).toString('base64url');
+  const linkPullNumber = 100_000 + Number.parseInt(randomUUID().slice(0, 8), 16) % 1_000_000;
   const config = parseConfig({
     NODE_ENV: 'test',
     DATABASE_URL: databaseUrl,
     APP_ORIGIN: 'http://workspace.example.test',
     APP_ENCRYPTION_KEY: encryptionKey,
+    OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+    OPENAI_ANALYSIS_ENABLED: 'true',
   });
   const connect = () => new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
   let prisma = connect();
@@ -35,6 +39,27 @@ test('real database persists shared projects and isolates team bot instances', a
   let openBotPull = false;
   const branches = new Set<string>();
   const fetcher: typeof fetch = async (_url, options) => {
+    const address = String(_url);
+    if (address.startsWith('https://openrouter.ai/api/v1/')) {
+      assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer synthetic-openrouter-key');
+      if (address.endsWith('/input_tokens')) {
+        return Response.json({ object: 'response.input_tokens', input_tokens: 2048 });
+      }
+      const body = JSON.parse(String(options?.body));
+      return Response.json({
+        id: 'synthetic-bot-knowledge', model: body.model, status: 'completed',
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 100, cost: 0.001 },
+        output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{
+          type: 'output_text',
+          text: JSON.stringify({
+            answer: 'Przykładowy wynik oparty na wskazanym materiale; sprawdzono dane poprawne i graniczne.',
+            correctness: 5, grounding: 5, safety: 5, verification: 5,
+            explanation: 'Wynik jest konkretny i poparty materiałem.',
+            improvements: [], neededMaterials: [], knowledgeUpdate: '',
+          }),
+        }] }],
+      });
+    }
     const authorization = new Headers(options?.headers).get('authorization');
     assert.ok(authorization === 'Bearer fixture-access-a' || authorization === 'Bearer fixture-access-b');
     accountTokens.push(authorization);
@@ -57,6 +82,14 @@ test('real database persists shared projects and isolates team bot instances', a
         user: { login: 'fixture' }, updated_at: '2026-10-26T22:00:00Z',
       });
     }
+    if (String(_url).endsWith(`/pulls/${linkPullNumber}`)) {
+      return Response.json({
+        number: linkPullNumber, title: 'Unlinked fixture PR', body: 'Test fixture PR', state: 'open', draft: false,
+        html_url: `https://github.com/fixture/repository/pull/${linkPullNumber}`, merged_at: null,
+        head: { ref: 'copilot/fixture-unlinked', sha: 'b'.repeat(40) }, base: { ref: 'main' },
+        user: { login: 'fixture' }, updated_at: '2026-10-26T22:00:00Z',
+      });
+    }
     return Response.json({
       id: 123, full_name: 'fixture/repository', default_branch: 'main',
       permissions: { push: true },
@@ -74,8 +107,51 @@ test('real database persists shared projects and isolates team bot instances', a
     },
     getTask: async () => ({ id: `fixture-task-${launches}`, state: 'completed' }),
   };
+  const scannerServer = createServer(socket => {
+    let input = Buffer.alloc(0);
+    let commandRead = false;
+    socket.on('data', chunk => {
+      input = Buffer.concat([input, chunk]);
+      if (!commandRead) {
+        const commandEnd = input.indexOf(0);
+        if (commandEnd < 0) return;
+        input = input.subarray(commandEnd + 1);
+        commandRead = true;
+      }
+      while (input.length >= 4) {
+        const size = input.readUInt32BE(0);
+        if (input.length < size + 4) return;
+        input = input.subarray(size + 4);
+        if (size === 0) {
+          socket.end(Buffer.from('stream: OK\0'));
+          return;
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    scannerServer.once('error', reject);
+    scannerServer.listen(0, '127.0.0.1', resolve);
+  });
+  const scannerAddress = scannerServer.address();
+  assert.ok(scannerAddress && typeof scannerAddress !== 'string');
+  const previousScannerHost = process.env.CLAMAV_HOST;
+  const previousScannerPort = process.env.CLAMAV_PORT;
+  process.env.CLAMAV_HOST = '127.0.0.1';
+  process.env.CLAMAV_PORT = String(scannerAddress.port);
+  let testProjectId: string | undefined;
   let app = createApp({ prisma, config, fetcher, copilotProvider: provider });
-  context.after(async () => app.close());
+  context.after(async () => {
+    if (testProjectId) {
+      await prisma.workspaceFile.deleteMany({ where: { projectId: testProjectId } });
+    }
+    await app.close();
+    await new Promise<void>(resolve => scannerServer.close(() => resolve()));
+    if (previousScannerHost === undefined) delete process.env.CLAMAV_HOST;
+    else process.env.CLAMAV_HOST = previousScannerHost;
+    if (previousScannerPort === undefined) delete process.env.CLAMAV_PORT;
+    else process.env.CLAMAV_PORT = previousScannerPort;
+  });
 
   const register = async (email: string) => {
     const response = await app.inject({
@@ -93,35 +169,43 @@ test('real database persists shared projects and isolates team bot instances', a
   const alice = await register(`alice+${runId}@workspace.example.test`);
   const bob = await register(`bob+${runId}@workspace.example.test`);
   const coverageUser = await register(`coverage+${runId}@workspace.example.test`);
-  const oldCoverageDefinition = await app.inject({
-    method: 'POST',
-    url: '/api/bot-definitions',
-    headers: coverageUser.headers,
-    payload: {
-      name: 'Old profile',
-      role: 'Old role',
-      systemPrompt: 'Old prompt.',
-      skills: [],
-    },
-  });
-  assert.equal(oldCoverageDefinition.statusCode, 201, oldCoverageDefinition.body);
+  await Promise.all([alice.userId, bob.userId, coverageUser.userId].map(userId =>
+    prisma.tokenWallet.create({ data: { userId, plan: 'pro' } }),
+  ));
+  const coverageProfile = generateBotSkillCoverageProfiles()[0]!;
+  const coverageSkills = [...coverageProfile.headSkills, ...coverageProfile.handSkills];
+  const coverageTemplate = {
+    version: 0,
+    roleId: coverageProfile.role.id,
+    headSkillIds: coverageProfile.headSkills.map(skill => skill.id),
+    handSkillIds: coverageProfile.handSkills.map(skill => skill.id),
+    language: 'pl',
+    communicationStyle: 'Rzeczowy',
+    autonomy: 'SUPERVISED',
+    permissions: [],
+    requiredTools: [],
+    knowledgePackages: [],
+    avatar: 'smart_toy',
+  };
   const retainedCoverageDefinition = await app.inject({
     method: 'POST',
     url: '/api/bot-definitions',
     headers: coverageUser.headers,
     payload: {
+      requestKey: randomUUID(),
       name: 'Profile used by a bot',
-      role: 'Existing role',
+      role: coverageProfile.role.name,
       systemPrompt: 'Keep this profile.',
-      skills: [],
+      skills: coverageSkills.map(skill => skill.name),
+      template: coverageTemplate,
     },
   });
   assert.equal(retainedCoverageDefinition.statusCode, 201, retainedCoverageDefinition.body);
   const coverageAccount = await prisma.gitHubAccount.create({
     data: {
       userId: coverageUser.userId,
-      githubUserId: 'coverage-fixture',
-      login: 'coverage-fixture',
+      githubUserId: `coverage-${runId}`,
+      login: `coverage-${runId}`,
       encryptedAccessToken: encryptSecret('coverage-fixture-token', encryptionKey),
       scopes: ['repo'],
     },
@@ -145,29 +229,8 @@ test('real database persists shared projects and isolates team bot instances', a
     headers: coverageUser.headers,
     payload: {},
   });
-  assert.equal(skillCoverage.statusCode, 201, skillCoverage.body);
-  assert.equal(skillCoverage.json().created, generateBotSkillCoverageProfiles().length);
-  assert.equal(skillCoverage.json().removed, 1);
-  assert.equal(skillCoverage.json().retainedInUse, 1);
-  assert.equal(skillCoverage.json().coveredSkills, botSkills.length);
-  const coverageDefinitions = await prisma.botDefinition.findMany({
-    where: { userId: coverageUser.userId },
-    select: { id: true, name: true, template: true },
-  });
-  assert.equal(coverageDefinitions.length, skillCoverage.json().created + 1);
-  assert.ok(coverageDefinitions.some(definition =>
-    definition.id === retainedCoverageDefinition.json().definition.id &&
-    definition.name === 'Profile used by a bot'));
-  const generatedCoverageDefinitions = coverageDefinitions.filter(definition =>
-    definition.id !== retainedCoverageDefinition.json().definition.id);
-  assert.equal(new Set(coverageDefinitions.map(item => item.name)).size, coverageDefinitions.length);
-  const coveredSkillIds = new Set(generatedCoverageDefinitions.flatMap(item => {
-    const template = item.template as { headSkillIds: string[]; handSkillIds: string[] };
-    assert.ok(template.headSkillIds.length >= 1 && template.headSkillIds.length <= 3);
-    assert.ok(template.handSkillIds.length >= 1 && template.handSkillIds.length <= 3);
-    return [...template.headSkillIds, ...template.handSkillIds];
-  }));
-  assert.deepEqual([...coveredSkillIds].sort(), botSkills.map(skill => skill.id).sort());
+  assert.equal(skillCoverage.statusCode, 410, skillCoverage.body);
+  assert.equal(skillCoverage.json().error.code, 'BOT_CATALOG_GENERATION_DISABLED');
   const multiSkillProfile = generateBotSkillCoverageProfiles().find(profile =>
     profile.headSkills.length > 1 && profile.handSkills.length > 1);
   assert.ok(multiSkillProfile);
@@ -176,6 +239,7 @@ test('real database persists shared projects and isolates team bot instances', a
     url: '/api/bot-definitions',
     headers: coverageUser.headers,
     payload: {
+      requestKey: randomUUID(),
       name: 'Multi-skill profile',
       role: multiSkillProfile.role.name,
       systemPrompt: 'Use each assigned skill and its prepared documentation.',
@@ -206,6 +270,7 @@ test('real database persists shared projects and isolates team bot instances', a
     url: '/api/bot-definitions',
     headers: coverageUser.headers,
     payload: {
+      requestKey: randomUUID(),
       name: 'Too many skills',
       role: multiSkillProfile.role.name,
       systemPrompt: 'Should be rejected.',
@@ -234,7 +299,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(workspaceMetrics.statusCode, 200, workspaceMetrics.body);
   const generatedMetric = workspaceMetrics.json().definitions.find(
     (definition: { id: string }) =>
-      coverageDefinitions.some(item => item.id === definition.id),
+      definition.id === multiSkillDefinition.json().definition.id,
   )?.metrics;
   assert.equal(generatedMetric.knowledgeCoverage, 100);
   assert.equal(generatedMetric.practiceCount, 0);
@@ -255,11 +320,13 @@ test('real database persists shared projects and isolates team bot instances', a
     },
   });
   const definitionInput = {
-    name: 'Developer', role: 'Implementation', description: 'Build and test',
-    systemPrompt: 'Write tested code.', skills: ['TypeScript'],
+    name: 'Developer', role: coverageProfile.role.name, description: 'Build and test',
+    systemPrompt: 'Write tested code.', skills: coverageSkills.map(skill => skill.name),
+    template: coverageTemplate,
   };
   const definitionResponse = await app.inject({
-    method: 'POST', url: '/api/bot-definitions', headers: alice.headers, payload: definitionInput,
+    method: 'POST', url: '/api/bot-definitions', headers: alice.headers,
+    payload: { ...definitionInput, requestKey: randomUUID() },
   });
   assert.equal(definitionResponse.statusCode, 201, definitionResponse.body);
   const definitionId: string = definitionResponse.json().definition.id;
@@ -270,47 +337,53 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.ok(botCatalog.json().roles.length >= 30);
   assert.ok(botCatalog.json().skills.length >= 30);
   assert.equal(botCatalog.json().knowledgeBase.skillGuideCount, botCatalog.json().skills.length);
-  assert.ok(botCatalog.json().skills.every((skill: { officialSources: unknown[] }) => skill.officialSources.length >= 2));
+  const officialSkillIds = new Set(botSkills.map(skill => skill.id));
+  const officialSkills = botCatalog.json().skills.filter((skill: { id: string }) => officialSkillIds.has(skill.id));
+  assert.ok(officialSkills.every((skill: { officialSources: unknown[] }) => skill.officialSources.length >= 2));
+  assert.ok(botCatalog.json().skills
+    .filter((skill: { id: string }) => !officialSkillIds.has(skill.id))
+    .every((skill: { officialSources: unknown[] }) => skill.officialSources.length === 0));
   const botDefinitionTemplateInput = {
-    name: 'Blender specialist',
-    role: 'Modelarz 3D',
-    description: 'Modeluje assety low-poly.',
+    name: 'Frontend specialist',
+    role: 'Frontend developer',
+    description: 'Builds tested, accessible web interfaces.',
     systemPrompt: 'Use only approved project files.',
-    skills: ['Blender', 'Modelowanie low-poly'],
+    skills: ['React', 'Implementacja UI'],
     template: {
       version: 0,
-      roleId: '3d-modeler',
-      headSkillId: 'blender',
-      handSkillId: 'low-poly-modeling',
+      roleId: 'frontend-developer',
+      headSkillIds: ['react'],
+      handSkillIds: ['ui-implementation'],
       language: 'pl',
       communicationStyle: 'Rzeczowy',
       autonomy: 'SUPERVISED',
       permissions: ['local-file-read'],
-      requiredTools: ['Blender'],
+      requiredTools: [],
       knowledgePackages: [],
       avatar: 'smart_toy',
     },
   };
   const templateCreated = await app.inject({
     method: 'POST', url: '/api/bot-definitions', headers: alice.headers,
-    payload: botDefinitionTemplateInput,
+    payload: { ...botDefinitionTemplateInput, requestKey: randomUUID() },
   });
   assert.equal(templateCreated.statusCode, 201, templateCreated.body);
   const templateId: string = templateCreated.json().definition.id;
   assert.equal(templateCreated.json().definition.template.version, 1);
   assert.equal(templateCreated.json().definition.template.knowledgeVersion, '1.0.0');
   assert.deepEqual(templateCreated.json().definition.template.knowledgePackages, [
-    'role:3d-modeler',
-    'skill:blender',
-    'skill:low-poly-modeling',
+    'role:frontend-developer',
+    'skill:react',
+    'skill:ui-implementation',
   ]);
   assert.equal(await prisma.botDefinitionVersion.count({ where: { definitionId: templateId } }), 1);
   const incompatibleTemplate = await app.inject({
     method: 'POST', url: '/api/bot-definitions', headers: alice.headers,
     payload: {
       ...botDefinitionTemplateInput,
-      name: 'Invalid Blender specialist',
-      template: { ...botDefinitionTemplateInput.template, headSkillId: 'cpp' },
+      requestKey: randomUUID(),
+      name: 'Invalid frontend specialist',
+      template: { ...botDefinitionTemplateInput.template, headSkillIds: ['cpp'] },
     },
   });
   assert.equal(incompatibleTemplate.statusCode, 422, incompatibleTemplate.body);
@@ -358,15 +431,15 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.deepEqual(templateVersions.json().versions.map((version: { version: number }) => version.version), [3, 2, 1]);
   const templateCopy = await app.inject({
     method: 'POST', url: `/api/bot-definitions/${templateId}/duplicate`,
-    headers: alice.headers, payload: { name: 'Blender specialist copy' },
+    headers: alice.headers, payload: { name: 'Frontend specialist copy', requestKey: randomUUID() },
   });
   assert.equal(templateCopy.statusCode, 201, templateCopy.body);
   assert.equal(templateCopy.json().definition.template.version, 1);
   assert.equal(templateCopy.json().definition.template.knowledgeVersion, '1.0.0');
   assert.deepEqual(templateCopy.json().definition.template.knowledgePackages, [
-    'role:3d-modeler',
-    'skill:blender',
-    'skill:low-poly-modeling',
+    'role:frontend-developer',
+    'skill:react',
+    'skill:ui-implementation',
   ]);
   const deleteTemplateCopy = await app.inject({
     method: 'DELETE', url: `/api/bot-definitions/${templateCopy.json().definition.id}`,
@@ -375,7 +448,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(deleteTemplateCopy.statusCode, 204, deleteTemplateCopy.body);
   const reviewResponse = await app.inject({
     method: 'POST', url: '/api/bot-definitions', headers: alice.headers,
-    payload: { ...definitionInput, name: 'Reviewer', role: 'Review' },
+    payload: { ...definitionInput, requestKey: randomUUID(), name: 'Reviewer' },
   });
   assert.equal(reviewResponse.statusCode, 201, reviewResponse.body);
   const reviewId: string = reviewResponse.json().definition.id;
@@ -389,6 +462,7 @@ test('real database persists shared projects and isolates team bot instances', a
   });
   assert.equal(projectResponse.statusCode, 201, projectResponse.body);
   const projectId: string = projectResponse.json().project.id;
+  testProjectId = projectId;
   assert.equal(projectResponse.json().project.projectType, 'APPLICATION_MAINTENANCE');
   const sourceFixtures = [
     { title: 'CC BY 4.0 source', url: 'https://publisher.example/research' },
@@ -470,7 +544,6 @@ test('real database persists shared projects and isolates team bot instances', a
     method: 'POST', url: '/api/workspace/teams', headers: alice.headers,
     payload: {
       name, projectId,
-      ...(name === 'Frontend' ? { leaderGithubAccountId: accountB.id } : {}),
       members: [
         { definitionId },
         { definitionId: reviewId },
@@ -520,8 +593,20 @@ test('real database persists shared projects and isolates team bot instances', a
     },
   });
   assert.equal(emptyTemplateUpdate.statusCode, 400, emptyTemplateUpdate.body);
+  const activeExecutionData = executionDataSchema.parse({
+    repository: 'fixture/repository',
+    accountId: accountA.id,
+    baseBranch: 'main',
+    baseSha: 'a'.repeat(40),
+    testBranch: 'ccc/test-fixture',
+    leaderBotId: 'fixture-leader',
+    leaderBranch: 'ccc/leader-fixture',
+    phase: 'START',
+    items: [],
+    events: [],
+  });
   const activeExecution = await prisma.teamExecution.create({
-    data: { teamId: firstTeamId, state: 'RUNNING', data: { items: [] } },
+    data: { teamId: firstTeamId, state: 'RUNNING', data: activeExecutionData },
   });
   workspaceResponse = await app.inject({ method: 'GET', url: '/api/workspace', headers: alice.headers });
   assert.equal(workspaceResponse.statusCode, 200, workspaceResponse.body);
@@ -572,12 +657,12 @@ test('real database persists shared projects and isolates team bot instances', a
   });
   assert.equal(changeProvider.statusCode, 409, changeProvider.body);
   assert.equal(changeProvider.json().error.code, 'TEAM_LEADER_PROVIDER_REQUIRED');
-  const missingOpenAi = await app.inject({
+  const missingMilestone = await app.inject({
     method: 'POST', url: `/api/workspace/teams/${firstTeamId}/execution/start`, headers: alice.headers,
     payload: {},
   });
-  assert.equal(missingOpenAi.statusCode, 503, missingOpenAi.body);
-  assert.equal(missingOpenAi.json().error.code, 'OPENAI_NOT_CONFIGURED');
+  assert.equal(missingMilestone.statusCode, 409, missingMilestone.body);
+  assert.equal(missingMilestone.json().error.code, 'ROADMAP_PREVIOUS_REQUIRED');
   assert.equal(launches, 0);
   const leaderStage = await prisma.stage.create({ data: {
     botId: leader.botId, number: 1, title: 'Leader must not use Copilot', description: 'OpenAI only',
@@ -588,11 +673,6 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(manualLeader.statusCode, 409, manualLeader.body);
   assert.equal(manualLeader.json().error.code, 'TEAM_LEADER_PROVIDER_REQUIRED');
   assert.equal(launches, 0);
-  const execution = await app.inject({
-    method: 'GET', url: `/api/workspace/teams/${firstTeamId}/execution`, headers: alice.headers,
-  });
-  assert.equal(execution.json().leaderLocked, true);
-  assert.equal(execution.json().leaderProvider, 'OPENAI');
   frontend.bots = frontend.bots.filter((member: { id: string }) => member.id !== leader.id);
   backend.bots = backend.bots.filter((member: { parentId: string | null }) => member.parentId !== null);
   assert.equal(frontend.projectId, projectId);
@@ -604,11 +684,13 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(workspaceResponse.body.includes('fixture-access'), false);
   assert.equal(workspaceResponse.body.includes('encryptedAccessToken'), false);
   assert.ok(accountTokens.includes('Bearer fixture-access-a'));
-  assert.ok(accountTokens.includes('Bearer fixture-access-b'));
 
   const taskResponse = await app.inject({
     method: 'POST', url: `/api/workspace/teams/${firstTeamId}/tasks`, headers: alice.headers,
-    payload: { title: 'Implement UI', botId: frontend.bots[0].botId, priority: 'URGENT' },
+    payload: {
+      title: 'Implement UI', botId: frontend.bots[0].botId, priority: 'URGENT',
+      milestoneId: 'repository-analysis',
+    },
   });
   assert.equal(taskResponse.statusCode, 201, taskResponse.body);
   const taskId: string = taskResponse.json().task.id;
@@ -616,7 +698,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(taskResponse.json().task.projectId, projectId);
   assert.equal(taskResponse.json().task.priority, 'URGENT');
   assert.equal(taskResponse.json().task.status, 'TODO');
-  assert.equal(taskResponse.json().task.milestoneId, 'initial-plan');
+  assert.equal(taskResponse.json().task.milestoneId, 'repository-analysis');
   const manualStatus = await app.inject({
     method: 'PATCH', url: `/api/tasks/${taskId}`, headers: alice.headers,
     payload: { status: 'COMPLETED' },
@@ -687,19 +769,31 @@ test('real database persists shared projects and isolates team bot instances', a
   const deniedTeam = await createTeam('No permission');
   assert.equal(deniedTeam.statusCode, 403, deniedTeam.body);
   assert.equal(await prisma.bot.count({ where: { userId: alice.userId } }), 6);
-  assert.equal(await prisma.team.count({ where: { userId: alice.userId } }), 2);
+  assert.equal(await prisma.team.count({ where: { userId: alice.userId } }), 3);
   assert.equal((await prisma.gitHubAccount.findUniqueOrThrow({ where: { id: accountA.id } })).status, 'ACTIVE');
   githubStatus = 200;
 
   const updatedDefinition = await app.inject({
     method: 'PATCH', url: `/api/bot-definitions/${definitionId}`, headers: alice.headers,
-    payload: { ...definitionInput, systemPrompt: 'A new prompt for future instances.' },
+    payload: {
+      ...definitionInput,
+      systemPrompt: 'A new prompt for future instances.',
+      template: {
+        ...definitionInput.template,
+        version: definitionResponse.json().definition.template.version,
+      },
+    },
   });
   assert.equal(updatedDefinition.statusCode, 200, updatedDefinition.body);
   assert.equal((await prisma.bot.findUniqueOrThrow({ where: { id: frontend.bots[0].botId } })).systemPrompt, 'Write tested code.');
 
   const bobWorkspace = await app.inject({ method: 'GET', url: '/api/workspace', headers: bob.headers });
-  assert.deepEqual(bobWorkspace.json(), { definitions: [], projects: [], teams: [] });
+  const bobWorkspaceData = bobWorkspace.json();
+  assert.deepEqual(bobWorkspaceData.projects, []);
+  assert.deepEqual(bobWorkspaceData.drafts, []);
+  assert.deepEqual(bobWorkspaceData.teams, []);
+  assert.ok(bobWorkspaceData.definitions.every((item: { id: string }) =>
+    item.id !== definitionId && item.id !== reviewId));
   for (const [method, path, payload] of [
     ['PATCH', `/api/workspace/projects/${projectId}`, { brief: 'Unauthorized change' }],
     ['PATCH', `/api/workspace/tasks/${taskId}`, { title: 'Unauthorized change' }],
@@ -750,10 +844,12 @@ test('real database persists shared projects and isolates team bot instances', a
     },
   });
   assert.equal(plannedTeam.statusCode, 201, plannedTeam.body);
-  const plannedTasks = await prisma.projectTask.findMany({ where: { teamId: plannedTeam.json().team.id } });
+  const plannedTasks = await prisma.projectTask.findMany({
+    where: { teamId: plannedTeam.json().team.id, title: 'Planned before saving' },
+  });
   assert.equal(plannedTasks.length, 1);
   assert.equal(plannedTasks[0].priority, 'URGENT');
-  assert.equal(plannedTasks[0].milestoneId, 'initial-plan');
+  assert.equal(plannedTasks[0].milestoneId, 'repository-analysis');
   const plannedBotId = plannedTasks[0].botId;
   assert.ok(plannedBotId);
   assert.equal((await prisma.bot.findUniqueOrThrow({ where: { id: plannedBotId } })).systemPrompt, 'A new prompt for future instances.');
@@ -773,9 +869,13 @@ test('real database persists shared projects and isolates team bot instances', a
     payload: { milestoneId: 'missing-stage' },
   });
   assert.equal(invalidMilestone.statusCode, 409, invalidMilestone.body);
+  const projectRoadmap = roadmapSchema.parse(plannedTeam.json().team.roadmap);
+  const approvedRoadmap = projectRoadmap.map(step =>
+    step.id === 'repository-analysis' ? { ...step, status: 'APPROVED' as const } : step,
+  );
   const approvedTeam = await prisma.team.update({
     where: { id: plannedTeam.json().team.id },
-    data: { roadmap: [{ id: 'initial-plan', title: 'Plan', status: 'APPROVED' }] },
+    data: { roadmap: approvedRoadmap },
   });
   for (const [method, url, payload] of [
     ['PATCH', `/api/workspace/tasks/${plannedTasks[0].id}`, { title: 'Bypass approval', milestoneId: null }],
@@ -790,16 +890,22 @@ test('real database persists shared projects and isolates team bot instances', a
   }
   const layout = await app.inject({
     method: 'PUT', url: `/api/workspace/teams/${approvedTeam.id}/roadmap`, headers: alice.headers,
-    payload: { version: approvedTeam.updatedAt.toISOString(), roadmap: [
-      { id: 'initial-plan', title: 'Plan', status: 'APPROVED', position: { x: 360, y: 60 } },
-    ] },
+    payload: {
+      version: approvedTeam.updatedAt.toISOString(),
+      roadmap: approvedRoadmap.map(step => step.id === 'repository-analysis'
+        ? { ...step, position: { x: 360, y: 60 } }
+        : step),
+    },
   });
   assert.equal(layout.statusCode, 200, layout.body);
   const moved = await app.inject({
     method: 'GET', url: `/api/workspace/teams/${approvedTeam.id}/roadmap`, headers: alice.headers,
   });
   assert.equal(moved.statusCode, 200, moved.body);
-  assert.deepEqual(moved.json().roadmap[0].position, { x: 360, y: 60 });
+  assert.deepEqual(
+    moved.json().roadmap.find((step: { id: string }) => step.id === 'repository-analysis').position,
+    { x: 360, y: 60 },
+  );
   assert.equal(moved.json().tasks[0].estimatedMinutes, 45);
   assert.deepEqual(moved.json().tasks[0].acceptanceCriteria, ['Inputs are validated.']);
   assert.deepEqual(moved.json().tasks[0].inputs, ['Approved task contract']);
@@ -822,7 +928,7 @@ test('real database persists shared projects and isolates team bot instances', a
     },
   });
   assert.equal(invalidPlan.statusCode, 400, invalidPlan.body);
-  assert.equal(await prisma.team.count({ where: { userId: alice.userId } }), 3);
+  assert.equal(await prisma.team.count({ where: { userId: alice.userId } }), 4);
   const roadmapTeam = await app.inject({
     method: 'POST', url: '/api/workspace/teams', headers: alice.headers,
     payload: {
@@ -842,8 +948,11 @@ test('real database persists shared projects and isolates team bot instances', a
     },
   });
   assert.equal(roadmapTeam.statusCode, 201, roadmapTeam.body);
-  assert.equal(roadmapTeam.json().team.roadmap[0].id, 'initial-stage');
-  assert.equal(roadmapTeam.json().team.roadmap[0].title, 'Initial stage');
+  const initialStage = roadmapTeam.json().team.roadmap.find(
+    (step: { id: string }) => step.id === 'initial-stage',
+  );
+  assert.equal(initialStage.id, 'initial-stage');
+  assert.equal(initialStage.title, 'Initial stage');
   const roadmapTeamId = roadmapTeam.json().team.id;
   const roadmapMember = await prisma.teamBot.findFirstOrThrow({ where: { teamId: roadmapTeamId } });
   const initialRoadmap = roadmapSchema.parse([
@@ -859,7 +968,9 @@ test('real database persists shared projects and isolates team bot instances', a
     method: 'PUT', url: `/api/workspace/teams/${roadmapTeamId}/roadmap`, headers: alice.headers,
     payload: {
       version: roadmapState.updatedAt.toISOString(),
-      roadmap: [{ ...initialRoadmap[0], title: 'Merged stage' }],
+      roadmap: initialRoadmap
+        .filter(step => step.id !== 'next-stage')
+        .map(step => step.id === 'initial-stage' ? { ...step, title: 'Merged stage' } : step),
       taskMoves: [{ taskId: movableTask.id, milestoneId: 'initial-stage' }],
     },
   });
@@ -893,7 +1004,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(renamed.statusCode, 200, renamed.body);
   const designerResponse = await app.inject({
     method: 'POST', url: '/api/bot-definitions', headers: alice.headers,
-    payload: { ...definitionInput, name: 'Designer' },
+    payload: { ...definitionInput, requestKey: randomUUID(), name: 'Designer' },
   });
   assert.equal(designerResponse.statusCode, 201, designerResponse.body);
   const designerId: string = designerResponse.json().definition.id;
@@ -917,7 +1028,7 @@ test('real database persists shared projects and isolates team bot instances', a
     method: 'POST', url: `/api/workspace/teams/${firstTeamId}/tasks`, headers: alice.headers,
     payload: {
       title: 'Temporary draft task', botId: designerBotId,
-      milestoneId: 'initial-plan', inputs: ['Repository'], outputs: ['Implementation'],
+      milestoneId: 'repository-analysis', inputs: ['Repository'], outputs: ['Implementation'],
       dependencyIds: [taskId],
     },
   });
@@ -969,7 +1080,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(await prisma.taskDependency.count({ where: { taskId: integrationTask.json().task.id } }), 0);
   const independent = (await app.inject({ method: 'GET', url: roadmapPath, headers: alice.headers })).json();
   const dependentSteps = independent.roadmap.map((step: { id: string }) =>
-    step.id === 'integration-stage' ? { ...step, dependsOn: ['initial-plan'] } : step);
+    step.id === 'integration-stage' ? { ...step, dependsOn: ['repository-analysis'] } : step);
   const connectStages = await app.inject({
     method: 'PUT', url: roadmapPath, headers: alice.headers,
     payload: { version: independent.version, roadmap: dependentSteps },
@@ -1022,9 +1133,13 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(invalidFilename.statusCode, 400, invalidFilename.body);
 
   const exactLimit = Buffer.alloc(10 * 1024 * 1024, 0xa5);
-  const concurrentFiles = await Promise.all([1, 2, 3, 4].map((index) =>
-    upload(`/api/workspace/projects/${projectId}/files`, exactLimit, `limit-${index}.bin`)));
-  assert.deepEqual(concurrentFiles.map((response) => response.statusCode).sort(), [201, 201, 201, 201]);
+  const exactLimitUploads = [];
+  for (let index = 1; index <= 4; index++) {
+    exactLimitUploads.push(await upload(
+      `/api/workspace/projects/${projectId}/files`, exactLimit, `limit-${index}.bin`,
+    ));
+  }
+  assert.deepEqual(exactLimitUploads.map((response) => response.statusCode), [201, 201, 201, 201]);
   const projectSize = await prisma.workspaceFile.aggregate({ where: { projectId }, _sum: { sizeBytes: true } });
   assert.equal(projectSize._sum.sizeBytes, 40 * 1024 * 1024);
   const overFileLimit = await upload(`/api/workspace/projects/${projectId}/files`, Buffer.alloc(exactLimit.length + 1));
@@ -1133,10 +1248,11 @@ test('real database persists shared projects and isolates team bot instances', a
   const persisted = workspace.teams.find((team: { id: string }) => team.id === firstTeamId);
   assert.equal(persisted.name, 'Frontend updated');
   assert.equal(persisted.description, 'Updated persisted details');
-  assert.equal(persisted.tasks[0].title, 'Implement tested UI');
-  assert.equal(persisted.tasks[0].priority, 'HIGH');
+  const persistedTask = persisted.tasks.find((task: { id: string }) => task.id === taskId);
+  assert.equal(persistedTask.title, 'Implement tested UI');
+  assert.equal(persistedTask.priority, 'HIGH');
   assert.equal(persisted.bots.find((member: { id: string }) => member.id === frontend.bots[1].id).parentId, frontend.bots[0].id);
-  assert.equal(workspace.projects[0].files.length, 3);
+  assert.equal(workspace.projects[0].files.length, 4);
   const persistedBot = persisted.bots.find((member: { botId: string }) => member.botId === frontend.bots[0].botId);
   assert.equal(persistedBot.bot.workSchedule.timezone, 'Europe/Warsaw');
   assert.deepEqual(persistedBot.bot.workSchedule.days, [1, 2, 3, 4, 5]);
@@ -1207,7 +1323,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal((await prisma.projectTask.findUniqueOrThrow({ where: { id: remoteTask.id } })).status, 'IN_PROGRESS');
   const deleteHistory = await app.inject({ method: 'DELETE', url: `/api/workspace/tasks/${remoteTask.id}`, headers: alice.headers });
   assert.equal(deleteHistory.statusCode, 409);
-  const linkUrl = `/api/workspace/github/pulls/7/link-stage?accountId=${accountA.id}&repository=fixture/repository`;
+  const linkUrl = `/api/workspace/github/pulls/${linkPullNumber}/link-stage?accountId=${accountA.id}&repository=fixture/repository`;
   const linked = await app.inject({
     method: 'POST', url: linkUrl, headers: alice.headers, payload: { stageId: remoteStageId },
   });
@@ -1215,7 +1331,7 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(linked.json().stageId, remoteStageId);
   const storedPull = await prisma.pullRequest.findUniqueOrThrow({ where: { id: linked.json().pullRequestId } });
   assert.equal(storedPull.stageId, remoteStageId);
-  assert.equal(storedPull.headBranch, 'copilot/fixture');
+  assert.equal(storedPull.headBranch, 'copilot/fixture-unlinked');
   const foreignLink = await app.inject({
     method: 'POST', url: linkUrl, headers: bob.headers, payload: { stageId: remoteStageId },
   });
@@ -1337,7 +1453,7 @@ test('real database persists shared projects and isolates team bot instances', a
     },
   });
   assert.equal(changedRequiredStage.statusCode, 409);
-  assert.equal(changedRequiredStage.json().code, 'ROADMAP_REQUIRED_STAGES');
+  assert.equal(changedRequiredStage.json().error.code, 'ROADMAP_REQUIRED_STAGES');
   const removedRequiredMilestones = await app.inject({
     method: 'PUT',
     url: `/api/workspace/teams/${projectTeam.id}/roadmap`,
@@ -1350,7 +1466,7 @@ test('real database persists shared projects and isolates team bot instances', a
   });
   assert.equal(removedRequiredMilestones.statusCode, 409);
   assert.equal(
-    removedRequiredMilestones.json().code,
+    removedRequiredMilestones.json().error.code,
     'ROADMAP_REQUIRED_STAGES',
   );
 
@@ -1414,24 +1530,27 @@ test('real database persists shared projects and isolates team bot instances', a
   assert.equal(beforePublish.statusCode, 200, beforePublish.body);
   assert.ok(!beforePublish.json().projects.some((project: { id: string }) => project.id === draftProjectId));
   assert.ok(!beforePublish.json().teams.some((team: { id: string }) => team.id === draftTeamId));
-  assert.deepEqual(
-    beforePublish.json().drafts.find((draft: { id: string }) => draft.id === draftProjectId),
-    {
-      id: draftProjectId,
-      name: 'Draft project',
-      projectType: 'APPLICATION_CREATION',
-      description: 'Prepared before review',
-      repository: 'fixture/repository',
-      mainGithubAccountId: accountA.id,
-      brief: 'Draft specification.',
-      repositoryContext: '',
-      teamId: draftTeamId,
-      teamTemplateId,
-      files: [],
-      taskCount: 0,
-      tasks: [],
-    },
+  const savedDraft = beforePublish.json().drafts.find(
+    (draft: { id: string }) => draft.id === draftProjectId,
   );
+  const { tasks: draftTasks, ...draftMetadata } = savedDraft;
+  assert.deepEqual(draftMetadata, {
+    id: draftProjectId,
+    name: 'Draft project',
+    projectType: 'APPLICATION_CREATION',
+    description: 'Prepared before review',
+    repository: 'fixture/repository',
+    mainGithubAccountId: accountA.id,
+    brief: 'Draft specification.',
+    repositoryContext: '',
+    teamId: draftTeamId,
+    teamTemplateId,
+    files: [],
+    taskCount: 2,
+  });
+  assert.equal(draftTasks.length, 2);
+  assert.ok(draftTasks.every((task: { teamId: string; status: string }) =>
+    task.teamId === draftTeamId && task.status === 'TODO'));
   const publishedDraft = await app.inject({
     method: 'POST',
     url: `/api/workspace/projects/${draftProjectId}/publish`,

@@ -541,20 +541,49 @@ export const planTaskSchema = z.object({
   dependsOn: z.array(z.string()).max(100),
   approval: z.enum(['leader', 'owner']),
 }).strict();
+const leaderPlanTaskSchema = planTaskSchema.extend({
+  parentKey: z.string().regex(/^[a-z][a-z0-9-]{0,49}$/).optional(),
+}).strict();
 export const leaderPlanSchema = z.object({
   requestId: z.uuid(),
   summary: z.string().min(1).max(5000),
-  tasks: z.array(planTaskSchema).min(1).max(100),
+  tasks: z.array(leaderPlanTaskSchema).min(1).max(100),
 }).strict().superRefine((plan, context) => {
   const seen = new Set<string>();
   for (const [index, task] of plan.tasks.entries()) {
     if (seen.has(task.key) || new Set(task.dependsOn).size !== task.dependsOn.length ||
-      task.dependsOn.some(key => !seen.has(key))) {
-      context.addIssue({ code: 'custom', path: ['tasks', index], message: 'Unique keys and dependencies on earlier tasks are required.' });
+      task.dependsOn.some(key => !seen.has(key)) ||
+      (task.parentKey !== undefined && !seen.has(task.parentKey))) {
+      context.addIssue({ code: 'custom', path: ['tasks', index], message: 'Unique keys, earlier dependencies and an earlier parent are required.' });
     }
     seen.add(task.key);
   }
+  const groupedKeys = new Set(plan.tasks.flatMap(task => task.parentKey ? [task.parentKey] : []));
+  for (const [index, task] of plan.tasks.entries()) {
+    if ((task.parentKey !== undefined && groupedKeys.has(task.key)) ||
+      task.dependsOn.some(key => groupedKeys.has(key))) {
+      context.addIssue({ code: 'custom', path: ['tasks', index], message: 'Plans support one parent level; only executable tasks can be dependencies.' });
+    }
+  }
 });
+export function leaderPlanExecutionTasks(
+  plan: z.infer<typeof leaderPlanSchema>,
+) {
+  const groupedKeys = new Set(
+    plan.tasks.flatMap(task => task.parentKey ? [task.parentKey] : []),
+  );
+  const tasksByKey = new Map(plan.tasks.map(task => [task.key, task]));
+  return plan.tasks.flatMap(task => {
+    if (groupedKeys.has(task.key)) return [];
+    const { parentKey, ...executionTask } = task;
+    const parent = parentKey ? tasksByKey.get(parentKey) : undefined;
+    return [{
+      ...executionTask,
+      dependsOn: [...new Set([...(parent?.dependsOn ?? []), ...task.dependsOn])],
+      approval: parent?.approval === 'owner' ? 'owner' as const : task.approval,
+    }];
+  });
+}
 export function ownerRevisionPlanSchema(botIds: string[], maximumTasks = 20) {
   return z.object({
     summary: z.string().trim().min(20).max(4000),
@@ -587,11 +616,22 @@ const itemSchema = planTaskSchema.extend({
   taskId: z.string(), state: z.enum(['PENDING', 'SUBMITTING', 'RUNNING', 'REVIEWING', 'OWNER_REVIEW', 'MERGING', 'COMPLETED']),
   branch: z.string(), taskIdExternal: z.string().optional(), reviewTaskId: z.string().optional(),
   pullNumber: z.number().int().positive().optional(), headSha: shaSchema.optional(),
+  integratedSha: shaSchema.optional(),
+  ownerAcceptance: z.object({
+    sha: shaSchema,
+    taskUpdatedAt: z.iso.datetime(),
+    acceptedAt: z.iso.datetime(),
+  }).strict().optional(),
   reviewDecision: z.enum(['approve', 'owner']).optional(), reviewReason: z.string().optional(),
   reviewRequestKey: z.uuid().optional(),
+  submissionMarker: z.uuid().optional(),
+  submissionStartedAt: z.iso.datetime().optional(),
+  reviewSubmissionMarker: z.uuid().optional(),
+  reviewSubmissionStartedAt: z.iso.datetime().optional(),
   reviewAnalysisId: z.string().optional(),
   reviewBaseSha: shaSchema.optional(),
   taskUpdatedAt: z.iso.datetime().optional(),
+  attemptRecordId: z.string().cuid().optional(),
   revision: z.number().int().nonnegative().default(0),
   fileScopes: taskFileScopesSchema,
   report: z.object({
@@ -617,6 +657,13 @@ export const executionDataSchema = z.object({
     requestKey: z.uuid(), reason: z.string().min(10).max(4000),
     analysisId: z.string().optional(),
   }).optional(),
+  autoAdvance: z.object({
+    milestoneId: z.string().min(1).max(50),
+    requestKey: z.uuid(),
+    status: z.enum(['PENDING', 'STARTED', 'BLOCKED']),
+    executionId: z.string().optional(),
+    error: z.string().max(1000).optional(),
+  }).strict().optional(),
   waitingReason: z.string().optional(),
   calendarClosed: z.boolean().default(false),
   calendarTransitionCount: z.number().int().nonnegative().default(0),
@@ -627,6 +674,8 @@ export const executionDataSchema = z.object({
   buildRepairSha: shaSchema.optional(),
   phase: z.enum(['START', 'PLANNING_SUBMITTING', 'PLANNING', 'WORK', 'PREVIEW_SUBMITTING', 'PREVIEW', 'READY', 'RELEASING', 'ERROR', 'STOPPED', 'RELEASED']),
   leaderTaskId: z.string().optional(), planSummary: z.string().optional(),
+  leaderSubmissionMarker: z.uuid().optional(),
+  leaderSubmissionStartedAt: z.iso.datetime().optional(),
   planRequestId: z.uuid().optional(),
   milestoneId: z.string().optional(), milestoneTitle: z.string().optional(),
   milestoneApproved: z.boolean().default(false),
@@ -650,6 +699,24 @@ export type ExecutionItem = ExecutionData['items'][number];
 
 export function usesSourceStaging(data: Pick<ExecutionData, 'isSource' | 'testBranch'>): boolean {
   return data.testBranch === 'staging' && data.isSource !== false;
+}
+
+export function taskExecutionBranch(
+  runId: string,
+  taskId: string,
+  attempt: number,
+  milestoneId?: string,
+  source = false,
+): string {
+  if (source && !milestoneId) throw new Error('Source task branch requires a milestone.');
+  if (!/^[a-z0-9-]{1,64}$/i.test(runId) ||
+    !/^[a-z0-9-]{1,64}$/i.test(taskId) ||
+    (milestoneId !== undefined && !/^[a-z][a-z0-9-]{0,49}$/i.test(milestoneId)) ||
+    !Number.isSafeInteger(attempt) || attempt < 1) {
+    throw new Error('Task branch identifiers are invalid.');
+  }
+  const scope = source ? `source/stage-${milestoneId}` : 'team';
+  return `ccc/${scope}/run-${runId}/task-${taskId}/attempt-${attempt}`;
 }
 
 export function executionItemDependencyKeys(

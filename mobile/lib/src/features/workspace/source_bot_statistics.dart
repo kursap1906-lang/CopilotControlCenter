@@ -102,6 +102,8 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
     final sdkUsage = (data['sdkUsage'] as List).cast<Map>();
     final leaderUsage = (data['leaderUsage'] as List).cast<Map>();
     final leaderTaskUsage = (data['leaderTaskUsage'] as List).cast<Map>();
+    final attemptUsage = (data['attemptUsage'] as List? ?? const [])
+        .cast<Map>();
     final accounts = (data['githubAccounts'] as List).cast<Map>();
     final balance = data['openRouterBalance'] as Map;
     final total = data['totalTasks'] as int;
@@ -162,7 +164,7 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                             ?.isEmpty !=
                         false)
                   const Text(
-                    'Limit Copilot: niedostępny; odśwież metadane konta w kosztach.',
+                    'Metadane limitu Copilot: niedostępne; nie są wymagane do wykonania zadania Source.',
                   )
                 else
                   for (final entry
@@ -171,7 +173,7 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                               as Map)
                           .entries)
                     Text(
-                      '${entry.key}: wykorzystano ${(entry.value as Map)['usedRequests']} / '
+                      'Limit informacyjny Copilot — ${entry.key}: wykorzystano ${(entry.value as Map)['usedRequests']} / '
                       '${(entry.value as Map)['isUnlimitedEntitlement'] == true ? 'bez limitu' : (entry.value as Map)['entitlementRequests']}'
                       ' · pozostało ${(entry.value as Map)['remainingPercentage']}%',
                     ),
@@ -194,7 +196,7 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                   'Saldo USD OpenRouter: niedostępne — nie skonfigurowano klucza zarządzającego.',
                 ),
               const Text(
-                'Koszt USD Copilot jest niedostępny; mnożnik nie jest kwotą USD. Starsze wykonania nie mają zapisanych szczegółowych danych SDK.',
+                'Koszt nowych wykonań SDK pochodzi z potwierdzonych generacji OpenRouter. Brak lub niepełny koszt pozostaje widoczny; mnożnik SDK nie jest kwotą USD.',
               ),
               Align(
                 alignment: Alignment.centerRight,
@@ -238,15 +240,18 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                             (row) => row['botId'] == bot['id'],
                           ))
                             ListTile(
-                              title: Text('Copilot · ${row['model']}'),
+                              title: Text(
+                                'OpenRouter (SDK BYOK) · ${row['model']}',
+                              ),
                               subtitle: Text(
                                 'Zadanie: ${row['taskId']} · agent: ${row['agentId'] ?? 'główny'}'
-                                ' · konto: ${accounts.where((account) => account['id'] == row['accountId']).map((account) => account['login']).firstOrNull ?? 'niedostępne'}'
+                                ' · konto repozytorium: ${accounts.where((account) => account['id'] == row['accountId']).map((account) => account['login']).firstOrNull ?? 'niedostępne'}'
                                 '\nWywołania: ${row['calls']} · wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
                                 ' · wyjście: ${_amount(row['outputTokens'], row['outputCalls'] as int, row['calls'] as int)}'
                                 ' · cache odczyt: ${_amount(row['cacheReadTokens'], row['cacheReadCalls'] as int, row['calls'] as int)}'
                                 ' · cache zapis: ${_amount(row['cacheWriteTokens'], row['cacheWriteCalls'] as int, row['calls'] as int)}'
-                                ' · mnożnik: ${_amount(row['billingMultiplier'], row['multiplierCalls'] as int, row['calls'] as int)}',
+                                ' · koszt OpenRouter: ${_amount(row['providerCostMicros'], row['providerCostCalls'] as int, row['calls'] as int, usd: true)}'
+                                ' · mnożnik SDK (nie USD): ${_amount(row['billingMultiplier'], row['multiplierCalls'] as int, row['calls'] as int)}',
                               ),
                             ),
                           if (!sdkUsage.any(
@@ -271,7 +276,7 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Przy tasku pokazujemy ostatnich 5 prób w zakresie. Pełna historia jest w sekcji „Każde uruchomienie Copilot SDK”.',
+                'Przy tasku pokazujemy ostatnich 5 prób w zakresie. Pełna historia jest w sekcji „Każde uruchomienie SDK”.',
               ),
               if (tasks.isEmpty) const Text('Brak zadań na tej stronie.'),
               for (final task in tasks)
@@ -281,13 +286,82 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                     'Przypisany bot: ${bots.where((bot) => bot['id'] == task['botId']).map((bot) => bot['name']).firstOrNull ?? 'brak'}',
                   ),
                   children: [
+                    for (final attempt
+                        in (task['executionAttempts'] as List? ?? const [])
+                            .cast<Map>())
+                      Builder(
+                        builder: (_) {
+                          final evidence = attempt['evidence'] is Map
+                              ? attempt['evidence'] as Map
+                              : const <Object?, Object?>{};
+                          final report = evidence['report'] is Map
+                              ? evidence['report'] as Map
+                              : const <Object?, Object?>{};
+                          final tests = (report['tests'] as List? ?? const [])
+                              .cast<Map>();
+                          final usage = attemptUsage
+                              .where(
+                                (row) =>
+                                    row['attemptId'] == attempt['id'] &&
+                                    row['calls'] is num &&
+                                    (row['calls'] as num) > 0,
+                              )
+                              .toList();
+                          return ExpansionTile(
+                            title: Text(
+                              'Próba Source ${attempt['attemptNumber']} · ${attempt['status']}',
+                            ),
+                            subtitle: Text(
+                              'Gałąź: ${attempt['branch']} · baza: ${attempt['baseSha'] ?? 'brak'}'
+                              ' · wynik: ${attempt['resultSha'] ?? 'brak'}'
+                              ' · review: ${attempt['reviewDecision'] ?? 'brak'}',
+                            ),
+                            children: [
+                              if (tests.isNotEmpty)
+                                for (final test in tests)
+                                  ListTile(
+                                    title: Text(
+                                      'Test: ${test['command'] ?? 'brak komendy'} · ${test['result'] ?? 'brak wyniku'}',
+                                    ),
+                                    subtitle: Text(
+                                      '${test['details'] ?? 'Brak szczegółów'}',
+                                    ),
+                                  ),
+                              for (final row in usage)
+                                ListTile(
+                                  title: Text(
+                                    'Użycie ${row['model'] ?? 'nieznany model'}'
+                                    '${row['agentId'] == null ? '' : ' · agent ${row['agentId']}'}',
+                                  ),
+                                  subtitle: Text(
+                                    'Wywołania: ${row['calls']} · wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
+                                    ' · wyjście: ${_amount(row['outputTokens'], row['outputCalls'] as int, row['calls'] as int)}'
+                                    ' · koszt: ${_amount(row['providerCostMicros'], row['providerCostCalls'] as int, row['calls'] as int, usd: true)}',
+                                  ),
+                                ),
+                              if (usage.isEmpty)
+                                const ListTile(
+                                  title: Text(
+                                    'Brak telemetrii tej próby; nie oznacza to zerowego użycia.',
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
                     for (final run in (task['runs'] as List).cast<Map>())
                       ListTile(
                         title: Text(
                           '${(run['bot'] as Map)['name']} · ${run['status']}',
                         ),
                         subtitle: Text(
-                          'Start: ${run['startedAt'] ?? 'niedostępny'} · koniec: ${run['finishedAt'] ?? 'niedostępny'}',
+                          'Start: ${run['startedAt'] ?? 'niedostępny'} · koniec: ${run['finishedAt'] ?? 'niedostępny'}'
+                          ' · testy: ${run['testsPassed'] == null
+                              ? 'brak danych'
+                              : run['testsPassed'] == true
+                              ? 'zaliczone'
+                              : 'niezaliczone'}'
+                          '${run['testCommand'] == null ? '' : ' (${run['testCommand']})'}',
                         ),
                       ),
                     for (final row in sdkUsage.where(
@@ -295,7 +369,7 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                     ))
                       ListTile(
                         title: Text(
-                          'Copilot · ${row['model']} · agent: ${row['agentId'] ?? 'główny'}',
+                          'OpenRouter (SDK BYOK) · ${row['model']} · agent: ${row['agentId'] ?? 'główny'}',
                         ),
                         subtitle: Text(
                           'Wejście: ${_amount(row['inputTokens'], row['inputCalls'] as int, row['calls'] as int)}'
@@ -350,7 +424,7 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
           ),
         ),
         WorkspacePanel(
-          title: 'Każde uruchomienie Copilot SDK',
+          title: 'Każde uruchomienie SDK',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -392,13 +466,14 @@ class _SourceBotStatisticsState extends State<SourceBotStatistics> {
                           '${usage['model']} · agent: ${usage['agentId'] ?? 'niepodany / sesja główna'}',
                         ),
                         subtitle: Text(
-                          'Konto: ${accounts.where((account) => account['id'] == usage['accountId']).map((account) => account['login']).firstOrNull ?? usage['accountId']}'
+                          'Konto repozytorium: ${accounts.where((account) => account['id'] == usage['accountId']).map((account) => account['login']).firstOrNull ?? usage['accountId']}'
                           '\nZdarzenia: ${usage['calls']}'
                           ' · wejście: ${_amount(usage['inputTokens'], usage['inputCalls'] as int, usage['calls'] as int)}'
                           ' · wyjście: ${_amount(usage['outputTokens'], usage['outputCalls'] as int, usage['calls'] as int)}'
                           '\nCache odczyt: ${_amount(usage['cacheReadTokens'], usage['cacheReadCalls'] as int, usage['calls'] as int)}'
                           ' · zapis: ${_amount(usage['cacheWriteTokens'], usage['cacheWriteCalls'] as int, usage['calls'] as int)}'
-                          '\nMnożnik (nie USD): ${_amount(usage['billingMultiplier'], usage['multiplierCalls'] as int, usage['calls'] as int)}',
+                          '\nKoszt OpenRouter: ${_amount(usage['providerCostMicros'], usage['providerCostCalls'] as int, usage['calls'] as int, usd: true)}'
+                          ' · mnożnik SDK (nie USD): ${_amount(usage['billingMultiplier'], usage['multiplierCalls'] as int, usage['calls'] as int)}',
                         ),
                       ),
                     if (!(data['runUsage'] as List? ?? const [])

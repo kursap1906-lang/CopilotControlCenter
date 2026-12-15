@@ -12,20 +12,25 @@ branches, open pull requests, or merge changes.
 After an owner approves an uncoordinated run, the API publishes the reviewed
 changes to a separate branch. Opening a pull request and merging remain separate
 actions; team-coordinated runs continue through the leader's review flow.
+Inference uses the platform's central OpenRouter key through the SDK's supported
+BYOK provider. A project's GitHub account is used only for repository access;
+it does not need a GitHub Copilot subscription or quota.
 
 ## Start the runner
 
 Run this only on a dedicated, isolated worker host, not on the API host. The host
 needs Node.js 24, the app dependencies, Docker, the pinned sandbox image from
 `sdk-worker/src/isolation.ts`, database connectivity, and access to GitHub and
-the Copilot SDK. It also needs outbound access to any assigned external
+OpenRouter. It also needs outbound access to any assigned external
 providers. The worker uses `sudo -n docker`; do not expose the Docker socket to
 the API container or the sandbox.
 
 1. Apply database migrations with `npm run db:migrate`.
-2. Provide the same `DATABASE_URL` and `APP_ENCRYPTION_KEY` as the API. The
-   worker decrypts the GitHub token associated with the task's project; no
-   shared Copilot token is configured on the worker. It loads `app/.env` when
+2. Provide the same `DATABASE_URL`, `APP_ENCRYPTION_KEY`, and central
+   `OPENROUTER_API_KEY` as the API. The worker decrypts the GitHub token
+   associated with the task's project for repository operations only; no
+   Copilot token or subscription is required. The model key is sent to the
+   trusted SDK runtime, never to the Docker sandbox. It loads `app/.env` when
    present; existing process environment values take precedence. Keep the
    database connection private and encrypted across hosts.
 3. Ensure the pinned image is already present on the worker host:

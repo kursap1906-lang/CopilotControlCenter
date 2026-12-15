@@ -6,8 +6,10 @@ import {
   assertReleaseReady, publicPreviewUrl, executionDataSchema,
   roadmapSchema, readyParallelItems, taskFileScopesSchema,
   ownerRevisionPlanSchema, usesSourceStaging, executionItemDependencyKeys,
+  taskExecutionBranch, leaderPlanExecutionTasks,
 } from './team-execution-state.ts';
 import { coordinationFingerprint } from '../ai/coordination.ts';
+import { branchNameForRun } from './run-shared.ts';
 
 const task = {
   key: 'build', botId: 'developer', title: 'Build ccc-preview',
@@ -38,6 +40,23 @@ test('execution dependencies expand parent edges into every executable child tas
     prerequisites: [{ dependsOnTaskId: 'sub-a' }],
   }, executions), ['t-sub-a']);
 });
+test('execution branches are isolated by run, task, attempt and Source stage', () => {
+  const first = taskExecutionBranch(requestId, 'task-a', 1, 'task-graph', true);
+  assert.equal(first, `ccc/source/stage-task-graph/run-${requestId}/task-task-a/attempt-1`);
+  assert.notEqual(taskExecutionBranch(requestId, 'task-b', 1, 'task-graph', true), first);
+  assert.notEqual(taskExecutionBranch(requestId, 'task-a', 2, 'task-graph', true), first);
+  assert.notEqual(taskExecutionBranch('other-run', 'task-a', 1, 'task-graph', true), first);
+  assert.throws(() => taskExecutionBranch(requestId, 'task-a', 1, undefined, true));
+  assert.throws(() => taskExecutionBranch(requestId, 'task-a', 0));
+  assert.throws(() => taskExecutionBranch(requestId, 'task/a', 1));
+});
+test('fallback SDK branches use the complete validated run ID', () => {
+  const first = branchNameForRun('clrunabcdefghijk1234567890');
+  const second = branchNameForRun('clrunzyxwvutsrq1234567890');
+  assert.equal(first, 'ccc/run-clrunabcdefghijk1234567890');
+  assert.notEqual(first, second);
+  assert.throws(() => branchNameForRun('run/id'), /SDK_RUN_ID_INVALID/);
+});
 test('roadmap stores positions and a dependency graph without cycles or dangling edges', () => {
   const first = { id: 'api', title: 'API', dependsOn: [], position: { x: 10, y: 20 } };
   const second = { id: 'ui', title: 'UI', dependsOn: ['api'], position: { x: 300, y: 120 } };
@@ -55,9 +74,39 @@ test('leader plans require bounded, acyclic assignments and an application build
   validateLeaderAssignments(plan, ['developer']);
   assert.throws(() => validateLeaderAssignments(plan, ['other']), /poza zespołem/);
   assert.throws(() => validateLeaderAssignments({ ...plan, tasks: [{ ...task, title: 'Form', description: 'Implement form validation with actual unit tests and API integration.' }] }, ['developer']), /kompilacji/);
+  const groupedPlan = leaderPlanSchema.parse({
+    requestId,
+    summary: 'Complete application workflow',
+    tasks: [
+      task,
+      { ...task, key: 'build-group', title: 'Application increment', dependsOn: ['build'], approval: 'owner' },
+      { ...task, key: 'build-implementation', parentKey: 'build-group' },
+      { ...task, key: 'verification', dependsOn: ['build-implementation'] },
+    ],
+  });
+  assert.equal(groupedPlan.tasks[2]?.parentKey, 'build-group');
+  assert.deepEqual(
+    leaderPlanExecutionTasks({
+      ...groupedPlan,
+      tasks: [
+        groupedPlan.tasks[0]!,
+        groupedPlan.tasks[1]!,
+        { ...groupedPlan.tasks[2]!, approval: 'leader' },
+        groupedPlan.tasks[3]!,
+      ],
+    }).map(({ key, dependsOn, approval }) => ({ key, dependsOn, approval })),
+    [
+      { key: 'build', dependsOn: [], approval: 'leader' },
+      { key: 'build-implementation', dependsOn: ['build'], approval: 'owner' },
+      { key: 'verification', dependsOn: ['build-implementation'], approval: 'leader' },
+    ],
+  );
   for (const tasks of [
     [task, task], [{ ...task, dependsOn: ['future'] }], [{ ...task, description: 'too short' }],
     [task, { ...task, key: 'next', dependsOn: ['build', 'build'] }],
+    [{ ...task, key: 'child', parentKey: 'missing' }],
+    [{ ...task, key: 'group' }, { ...task, key: 'child', parentKey: 'group' }, { ...task, key: 'nested', parentKey: 'child' }],
+    [{ ...task, key: 'group' }, { ...task, key: 'child', parentKey: 'group' }, { ...task, key: 'next', dependsOn: ['group'] }],
   ]) assert.equal(leaderPlanSchema.safeParse({ requestId, summary: 'Plan', tasks }).success, false);
 });
 test('coordinator selects only dependency-ready work and preserves owner gates', () => {

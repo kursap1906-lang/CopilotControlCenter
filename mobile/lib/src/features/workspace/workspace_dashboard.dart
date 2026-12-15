@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api.dart';
 import '../../core/token_amount.dart';
 import 'workspace_data.dart';
+import 'workspace_status.dart';
 import 'workspace_shell.dart';
 
 class WorkspaceMetricCard extends StatelessWidget {
@@ -790,7 +791,7 @@ class _WorkspaceTeamCardState extends State<WorkspaceTeamCard> {
                 ),
                 _TeamStatusBadge(
                   label: 'Czeka na akceptację',
-                  color: theme.colorScheme.tertiary,
+                  color: workspaceStatusColor('WAITING_APPROVAL'),
                 ),
               ],
             ),
@@ -952,9 +953,7 @@ class _WorkspaceTeamCardState extends State<WorkspaceTeamCard> {
                     label: currentTask.status == 'IN_PROGRESS'
                         ? 'W toku'
                         : 'W kolejce',
-                    color: currentTask.status == 'IN_PROGRESS'
-                        ? theme.colorScheme.primary
-                        : theme.colorScheme.onSurfaceVariant,
+                    color: workspaceStatusColor(currentTask.status),
                   ),
               ],
             ),

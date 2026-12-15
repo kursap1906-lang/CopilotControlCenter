@@ -542,17 +542,50 @@ model Team {
 }
 
 model TeamExecution {
-  id         String    @id @default(cuid())
-  teamId     String
-  state      String
-  data       Json      @db.JsonB
-  leaseUntil DateTime?
-  createdAt  DateTime  @default(now()) @db.Timestamptz(6)
-  updatedAt  DateTime  @updatedAt @db.Timestamptz(6)
-  team       Team      @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  id                 String    @id @default(cuid())
+  teamId             String
+  state              String
+  data               Json      @db.JsonB
+  requestKey         String?   @db.Uuid
+  requestFingerprint String?   @db.VarChar(64)
+  leaseUntil         DateTime?
+  createdAt          DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime  @updatedAt @db.Timestamptz(6)
+  team               Team      @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  attempts           TeamExecutionAttempt[]
 
+  @@unique([teamId, requestKey])
   @@index([teamId, createdAt])
   @@index([state, leaseUntil])
+}
+
+model TeamExecutionAttempt {
+  id              String        @id @default(cuid())
+  executionId     String
+  taskId          String
+  itemKey         String        @db.VarChar(50)
+  attemptNumber   Int
+  status          String        @db.VarChar(32)
+  prompt          String        @db.Text
+  reviewPrompt    String?       @db.Text
+  branch          String
+  baseSha         String        @db.VarChar(40)
+  resultSha       String?       @db.VarChar(40)
+  externalRunId   String?
+  pullNumber      Int?
+  reviewDecision  String?       @db.VarChar(16)
+  reviewReason    String?       @db.Text
+  evidence        Json          @default("{}") @db.JsonB
+  startedAt       DateTime      @default(now()) @db.Timestamptz(6)
+  finishedAt      DateTime?     @db.Timestamptz(6)
+  createdAt       DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(6)
+  execution       TeamExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  task            ProjectTask   @relation(fields: [taskId], references: [id], onDelete: Restrict)
+
+  @@unique([executionId, itemKey, attemptNumber])
+  @@index([taskId, createdAt])
+  @@index([executionId, startedAt])
 }
 
 model TeamBot {
@@ -628,6 +661,7 @@ model ProjectTask {
   prerequisites      TaskDependency[]  @relation("TaskPrerequisites")
   dependents         TaskDependency[]  @relation("TaskDependents")
   runs               TaskRun[]
+  executionAttempts  TeamExecutionAttempt[]
   botFeedback        BotTaskFeedback[]
   githubStage        Stage?            @relation(fields: [githubStageId], references: [id], onDelete: Restrict)
 
@@ -1644,6 +1678,8 @@ model TaskRunUsage {
   outputTokens      Int?
   cacheReadTokens   Int?
   cacheWriteTokens  Int?
+  providerCallId    String?  @db.VarChar(128)
+  providerCostMicros BigInt?
   billingMultiplier Float?
   occurredAt        DateTime @db.Timestamptz(6)
   run               TaskRun  @relation(fields: [runId], references: [id], onDelete: Cascade)

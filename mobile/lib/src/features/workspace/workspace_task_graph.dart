@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../../core/api.dart';
 import 'workspace_data.dart';
+import 'workspace_status.dart';
 import 'workspace_tasks.dart';
 
 const _nodeWidth = 272.0;
@@ -1036,6 +1037,7 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
                     for (final subtask in task.subtasks)
                       ListTile(
                         leading: CircleAvatar(
+                          backgroundColor: workspaceStatusColor(subtask.status),
                           child: Text(subtask.number.toString()),
                         ),
                         title: Text(subtask.title),
@@ -1043,12 +1045,36 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
                           '${workspaceTaskStatuses[subtask.status] ?? subtask.status}'
                           '${subtask.botId == null ? ' · Bez przypisanego bota' : ''}',
                         ),
-                        trailing: subtask.executionPrompt == null
-                            ? null
-                            : const Tooltip(
+                        trailing: Wrap(
+                          spacing: 4,
+                          children: [
+                            if (subtask.executionPrompt != null)
+                              const Tooltip(
                                 message: 'Ma zapisany prompt wykonawczy',
                                 child: Icon(Icons.description_outlined),
                               ),
+                            IconButton(
+                              tooltip: 'Edytuj subtask',
+                              onPressed: _saving
+                                  ? null
+                                  : () {
+                                      Navigator.pop(dialogContext);
+                                      _editSubtask(task, subtask);
+                                    },
+                              icon: const Icon(Icons.edit_outlined),
+                            ),
+                            IconButton(
+                              tooltip: 'Usuń subtask',
+                              onPressed: _saving
+                                  ? null
+                                  : () {
+                                      Navigator.pop(dialogContext);
+                                      _deleteSubtask(task, subtask);
+                                    },
+                              icon: const Icon(Icons.delete_outline),
+                            ),
+                          ],
+                        ),
                       ),
                   ],
                 ),
@@ -1100,6 +1126,101 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
           'outputs': draft.outputs,
           'dependencyIds': draft.dependencyIds,
         },
+      );
+      widget.onChanged();
+      await _load();
+    } on Exception catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
+  Future<void> _editSubtask(
+    WorkspaceTask parent,
+    WorkspaceSubtask subtask,
+  ) async {
+    _editing = true;
+    final draft = await showWorkspaceTaskEditor(
+      context,
+      assignees: [
+        for (final member in widget.team.members)
+          (id: member.botId, name: member.name),
+      ],
+      allowUnassigned: true,
+      taskId: subtask.id,
+      availableSubtasks: parent.subtasks,
+      initial: (
+        assigneeId: subtask.botId ?? '',
+        title: subtask.title,
+        description: subtask.description,
+        priority: subtask.priority,
+        estimatedMinutes: subtask.estimatedMinutes,
+        acceptanceCriteria: subtask.acceptanceCriteria,
+        fileScopes: subtask.fileScopes,
+        inputs: subtask.inputs,
+        outputs: subtask.outputs,
+        dependencyIds: subtask.dependencyIds,
+      ),
+    ).whenComplete(() => _editing = false);
+    if (draft == null || !mounted) return;
+    try {
+      final response = await widget.api.request(
+        '/workspace/tasks/${subtask.id}',
+        method: 'PATCH',
+        data: {
+          'title': draft.title,
+          'description': draft.description,
+          'botId': draft.assigneeId.isEmpty ? null : draft.assigneeId,
+          'priority': draft.priority,
+          'estimatedMinutes': draft.estimatedMinutes,
+          'acceptanceCriteria': draft.acceptanceCriteria,
+          'fileScopes': draft.fileScopes,
+          'inputs': draft.inputs,
+          'outputs': draft.outputs,
+          'dependencyIds': draft.dependencyIds,
+        },
+      );
+      if (response['ok'] != true) {
+        throw const ApiException(
+          'INVALID_WORKSPACE_RESPONSE',
+          'Serwer nie potwierdził zapisu subtasku.',
+        );
+      }
+      widget.onChanged();
+      await _load();
+    } on Exception catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
+  Future<void> _deleteSubtask(
+    WorkspaceTask parent,
+    WorkspaceSubtask subtask,
+  ) async {
+    if (!await _prepareChange() || !mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Usuń subtask?'),
+        content: Text(
+          'Subtask „${subtask.title}” zostanie usunięty. Historia wykonania lub zależności mogą zablokować tę operację.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Anuluj'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Usuń'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.api.request(
+        '/workspace/tasks/${parent.id}/subtasks/${subtask.id}',
+        method: 'DELETE',
       );
       widget.onChanged();
       await _load();
@@ -1390,13 +1511,7 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
         .firstOrNull;
     final statusColor = task.isStart
         ? _graphColor(stage?.color ?? '#49B879')
-        : task.status == 'COMPLETED'
-        ? const Color(0xFF49B879)
-        : task.status == 'IN_PROGRESS'
-        ? const Color(0xFF5C9BFF)
-        : task.status == 'BLOCKED'
-        ? const Color(0xFFE0A444)
-        : const Color(0xFF9B79E8);
+        : workspaceStatusColor(task.status);
     return Positioned(
       left: position.dx,
       top: position.dy,
@@ -1492,8 +1607,13 @@ class _WorkspaceTaskGraphState extends State<WorkspaceTaskGraph> {
                         IconButton(
                           visualDensity: VisualDensity.compact,
                           tooltip: 'Subtaski (${task.subtasks.length})',
-                          onPressed: _saving ? null : () => _manageSubtasks(task),
-                          icon: const Icon(Icons.account_tree_outlined, size: 18),
+                          onPressed: _saving
+                              ? null
+                              : () => _manageSubtasks(task),
+                          icon: const Icon(
+                            Icons.account_tree_outlined,
+                            size: 18,
+                          ),
                           color: colors.onSurface,
                         ),
                         IconButton(

@@ -77,7 +77,7 @@ class SourceStatisticsCharts extends StatelessWidget {
     }
     final charts = <Widget>[
       _StatisticsTrend(
-        title: 'Tokeny Copilot SDK w czasie',
+        title: 'Tokeny SDK (OpenRouter BYOK) w czasie',
         rows: _rows('sdkDaily'),
         series: const {'inputTokens': 'Wejście', 'outputTokens': 'Wyjście'},
       ),
@@ -87,7 +87,7 @@ class SourceStatisticsCharts extends StatelessWidget {
         series: const {'inputTokens': 'Wejście', 'outputTokens': 'Wyjście'},
       ),
       _StatisticsTrend(
-        title: 'Cache Copilot SDK w czasie',
+        title: 'Cache SDK (OpenRouter BYOK) w czasie',
         rows: _rows('sdkDaily'),
         series: const {
           'cacheReadTokens': 'Odczyt',

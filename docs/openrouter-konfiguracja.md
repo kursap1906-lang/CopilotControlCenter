@@ -3,8 +3,8 @@
 ## Zakres
 
 Lider, chat, dokumentacja/PDF, concept arty, Road Mapa, analiza repozytorium
-i testy wiedzy botow korzystaja z OpenRouter. Wykonawcy kodu pozostaja
-na Copilot SDK i osobnym budzecie GitHub. Historyczne identyfikatory `OPENAI`,
+i testy wiedzy botow korzystaja z OpenRouter. Wykonawcy kodu korzystaja
+z oficjalnego BYOK w Copilot SDK i centralnego klucza OpenRouter. Historyczne identyfikatory `OPENAI`,
 `OPENAI_TEAM_LEADER`, integracja `openai` i kody bledow sa zachowane dla
 kompatybilnosci danych; nie oznaczaja bezposrednich wywolan OpenAI.
 
@@ -31,6 +31,11 @@ kompatybilnosci danych; nie oznaczaja bezposrednich wywolan OpenAI.
    Starszy `OPENAI_ANALYSIS_ENABLED=true` nadal wlacza AI, ale wymaga juz
    `OPENROUTER_API_KEY`. Aby calkowicie wylaczyc AI, ustaw oba przelaczniki
    na `false` i usun klucz z konfiguracji procesu.
+   Worker SDK musi otrzymac ten sam klucz przez wlasne prywatne srodowisko
+   procesu (`OPENROUTER_API_KEY`). Nie umieszczaj go w bazie, kontenerze
+   sandbox, plikach repozytorium ani konfiguracji botow. Konto GitHub projektu
+   sluzy wylacznie do odczytu repozytorium i publikacji; nie wymaga subskrypcji
+   Copilot.
 4. Zweryfikuj kod:
 
    ```sh
@@ -65,7 +70,8 @@ kompatybilnosci danych; nie oznaczaja bezposrednich wywolan OpenAI.
 7. Sprawdz `/health/ready`, panel Integracje oraz krotki chat z projektem.
    Potwierdz wycene w interfejsie; test konfiguracji integracji sam w sobie
    nie wykonuje platnego wywolania. Sprawdz wybrane modele i koszty
-   w panelu OpenRouter.
+   w panelu OpenRouter. Koszt wywolan SDK jest zapisywany po potwierdzeniu
+   metadanych generacji; brak potwierdzenia pozostaje widoczny jako niepelny.
 
 ## Dobor modeli
 

@@ -1,16 +1,17 @@
 # Boty wykonawcze na Copilot SDK
 
 Bot jest przypisany do **projektu i jego repozytorium**, nie do konta GitHub.
-Lider zespołu nadal używa **OpenAI API**. Model wykonawcy działa przez
-`@github/copilot-sdk`; pliki i testy powstają w odizolowanym kontenerze.
+Lider i wykonawcy korzystają z centralnego klucza OpenRouter. Wykonawca używa
+oficjalnego BYOK w `@github/copilot-sdk`; administrator projektu nie potrzebuje
+subskrypcji ani osobnego klucza GitHub Copilot. Pliki i testy powstają
+w odizolowanym kontenerze.
 
 ## 1. Przygotuj GitHub
 
 1. Utwórz lub wybierz repozytorium z co najmniej jednym commitem.
-2. Na koncie obsługującym SDK włącz uprawnienie do GitHub Copilot i sprawdź
-   dostępny limit użycia. Organizacja musi zezwalać na Copilot CLI/SDK;
-   w razie potrzeby administrator zatwierdza aplikację OAuth i dostęp SSO.
-   Nie jest wymagany dawny endpoint GitHub Agent Tasks.
+2. Konto GitHub potrzebne jest wyłącznie do uwierzytelnionego dostępu do repozytorium.
+   Nie wymaga Copilot ani limitu Copilot; nie jest wymagany dawny endpoint
+   GitHub Agent Tasks.
 3. Dla logowania i dostępu aplikacji do repozytoriów utwórz aplikację OAuth:
    **GitHub → Settings → Developer settings → OAuth Apps → New OAuth App**.
    Ustaw adres strony aplikacji, a callback na
@@ -29,17 +30,17 @@ Są dwa oddzielne zastosowania poświadczeń:
 
 | Poświadczenie | Zastosowanie |
 |---|---|
-| Integracja GitHub projektu, zaszyfrowana w bazie | Odczyt repozytorium, branch, sesja modelu SDK, push i PR |
-| `OPENAI_API_KEY` backendu | Lider, planowanie i analizy OpenAI |
+| Integracja GitHub projektu, zaszyfrowana w bazie | Odczyt repozytorium, branch, push i PR |
+| Centralny `OPENROUTER_API_KEY` na serwerze i workerze | Lider, planowanie, analizy oraz sesja modelu SDK przez BYOK |
 
 1. Połącz konto GitHub w aplikacji i wybierz je wraz z repozytorium w
-   konfiguracji projektu Source. Konto musi mieć dostęp do Copilot oraz
-   uprawnienie zapisu do repozytorium. Token OAuth jest przechowywany
-   zaszyfrowany i używany przez workera dla zadań tego projektu.
-2. Nie konfiguruj wspólnego `COPILOT_GITHUB_TOKEN` na workerze ani nie
-   przekazuj tokenów w poleceniach, URL-ach, logach lub formularzach botów.
-   Szczegóły uwierzytelniania SDK:
-   [dokumentacja GitHub Copilot SDK](https://github.com/github/copilot-sdk/blob/main/docs/auth/authenticate.md).
+   konfiguracji projektu Source. Konto musi mieć dostęp do repozytorium, a do
+   publikacji także uprawnienie zapisu. Token OAuth jest przechowywany
+   zaszyfrowany i używany przez workera wyłącznie do operacji GitHub.
+2. Skonfiguruj centralny `OPENROUTER_API_KEY` w prywatnym środowisku backendu
+   i workera. Nie wymagaj od użytkowników klucza dostawcy i nie umieszczaj
+   klucza w bazie, kontenerze sandbox, repozytorium ani logach. Worker nie
+   potrzebuje `COPILOT_GITHUB_TOKEN`.
 
 ## 3. Uruchom backend i worker
 
@@ -65,11 +66,13 @@ Są dwa oddzielne zastosowania poświadczeń:
    ```dotenv
    DATABASE_URL=postgresql://...
    APP_ENCRYPTION_KEY=...
+   OPENROUTER_API_KEY=...
    SDK_TASK_EXECUTION_ENABLED=true
    ```
 
    Baza i klucz szyfrowania muszą odpowiadać backendowi. Worker potrzebuje
-   dostępu do sieci dla SDK i GitHub, ale narzędzia modelu działają offline.
+   dostępu do sieci dla OpenRouter i GitHub, ale narzędzia modelu działają
+   offline. Brak klucza OpenRouter uniemożliwia workerowi zgłoszenie gotowości.
 4. Uruchom `npm --prefix sdk-worker run task-runner` jako nadzorowaną usługę
    systemd na hoście workera. Sprawdź faktyczną nazwę skryptu w
    [package.json](../sdk-worker/package.json). Usługa ma działać także po
@@ -78,8 +81,9 @@ Są dwa oddzielne zastosowania poświadczeń:
    ponownie. Nie włączaj flagi przed przygotowaniem workera.
    `/api/capabilities` i panel sprawdzają świeży heartbeat kompatybilnego
    workera (`local-sdk`, `task-run:ready`), nie samo istnienie procesu.
-6. Pozostaw `OPENAI_ANALYSIS_ENABLED=true` i prawidłowy `OPENAI_API_KEY`,
-   jeżeli używasz lidera. SDK nie zastępuje lidera OpenAI.
+6. Pozostaw skonfigurowany centralny klucz OpenRouter, jeżeli używasz lidera.
+   Model wykonawcy i lidera korzystają z tego samego portfela, ale rozliczanie
+   wywołań SDK jest zapisywane osobno z potwierdzonego kosztu generacji.
 
 ## 4. Uruchom zadanie i potwierdź etap
 
@@ -116,8 +120,11 @@ sam odczyt listy modeli nim nie jest.
 ## Problemy
 
 - Brak workera: sprawdź usługę, Dockera, heartbeat oraz flagę po obu stronach.
-- `SDK_AUTH_REQUIRED`: sprawdź, czy konto GitHub wybrane dla projektu ma dostęp do Copilot
-  Copilot, politykę organizacji i SSO. Ponów jako nowe wykonanie.
+- `SDK_OPENROUTER_KEY_MISSING`: skonfiguruj centralny klucz OpenRouter na
+  workerze; konto GitHub nie potrzebuje Copilot.
+- Błąd rozliczenia wywołania: sprawdź status generacji w OpenRouter. Koszt
+  niepotwierdzony pozostaje oznaczony jako niepełny; nie jest traktowany jako
+  zero.
 - Brak dostępu do repozytorium: popraw integrację **projektu**, nie bota.
 - Błąd testów: przejrzyj zdarzenia i pliki; nie deklaruj sukcesu bez dowodu.
 - Brak powiadomienia zewnętrznego: wiadomość i powiadomienie są trwałe w

@@ -423,7 +423,7 @@ test('workspace settings reports bot tools available only with a ready assigned 
           id: 'local-sdk',
           capabilities: ['task-run:ready', 'provider:githubmcp', 'provider:python'],
           lastSeenAt: new Date(),
-          workerVersion: 'local-runtime-v2',
+          workerVersion: 'local-runtime-v3',
         }),
       },
     }),

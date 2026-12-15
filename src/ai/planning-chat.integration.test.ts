@@ -89,7 +89,11 @@ test('chat inserts an exact five-task stage between existing stages without self
   assert.equal(saved.findIndex(stage => stage.id === 'second'), saved.findIndex(stage => stage.id === insertedStage.id) + 1);
   assert.ok(insertedStage.dependsOn.includes('first'));
   assert.ok(saved.find(stage => stage.id === 'second')!.dependsOn.includes(insertedStage.id));
-  assert.deepEqual(saved.filter(stage => stage.id !== insertedStage.id).map(stage => stage.id), roadmap.map(stage => stage.id));
+  assert.deepEqual(
+    saved.filter(stage => stage.id !== insertedStage.id &&
+      !['repository-analysis', 'application-control'].includes(stage.id)).map(stage => stage.id),
+    roadmap.map(stage => stage.id),
+  );
   const tasks = await prisma.projectTask.findMany({ where: { teamId: team.id } });
   assert.equal(tasks.length, originalTasks.length + 5);
   assert.equal(tasks.filter(task => task.milestoneId === insertedStage.id).length, 5);

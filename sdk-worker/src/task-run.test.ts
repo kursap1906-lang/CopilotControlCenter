@@ -8,9 +8,10 @@ import {
   changesBetween, checkedFile, checkedPath, maxFileBytes, maxTotalBytes,
 } from './task-run-bounds.ts';
 import { decryptTaskCredential } from './task-run-credentials.ts';
-import { claimTaskRun, processTaskRun } from './task-run-jobs.ts';
+import { claimTaskRun, processTaskRun, reapExpiredTaskRun } from './task-run-jobs.ts';
 import { readTaskRepository } from './task-run-repository.ts';
 import { parseTaskUsage } from './task-run-session.ts';
+import { openRouterGenerationCostMicros } from './task-run-openrouter.ts';
 import { DockerTaskSandbox } from './task-run-sandbox.ts';
 import { docker } from './isolation.ts';
 import {
@@ -38,14 +39,54 @@ const encryptedServiceConfiguration = encryptSecret(JSON.stringify(serviceConfig
 test('SDK usage captures model metrics without turning missing values into zero', () => {
   const event = {
     id: randomUUID(), timestamp: new Date().toISOString(), agentId: 'subagent-1',
-    data: { model: 'model-test', inputTokens: 10, cost: 0.5 },
+    data: { model: 'model-test', inputTokens: 10, apiCallId: 'gen-test-123', cost: 0.5 },
   };
   const usage = parseTaskUsage(event);
   assert.equal(usage.inputTokens, 10);
   assert.equal(usage.outputTokens, undefined);
   assert.equal(usage.billingMultiplier, 0.5);
+  assert.equal(usage.providerCallId, 'gen-test-123');
   assert.equal(usage.agentId, 'subagent-1');
   assert.throws(() => parseTaskUsage({ ...event, data: { ...event.data, inputTokens: -1 } }));
+});
+
+test('OpenRouter generation accounting validates identity and rounds provider cost up to microdollars', async () => {
+  let requestUrl = '';
+  let authorization = '';
+  const usage = await openRouterGenerationCostMicros(
+    'gen-test-123', ' synthetic-key ', new AbortController().signal,
+    async (input, init) => {
+      requestUrl = String(input);
+      authorization = new Headers(init?.headers).get('authorization') ?? '';
+      return Response.json({ data: { id: 'gen-test-123', model: 'google/gemini-3.8-flash', total_cost: 0.0001231 } });
+    },
+  );
+  assert.equal(requestUrl, 'https://openrouter.ai/api/v1/generation?id=gen-test-123');
+  assert.equal(authorization, 'Bearer synthetic-key');
+  assert.deepEqual(usage, { model: 'google/gemini-3.8-flash', costMicros: 124n });
+  await assert.rejects(
+    openRouterGenerationCostMicros('not-a-generation-id', 'synthetic-key', new AbortController().signal),
+    /SDK_OPENROUTER_GENERATION_ID_INVALID/,
+  );
+  let calledWithoutKey = false;
+  await assert.rejects(
+    openRouterGenerationCostMicros(
+      'gen-test-123', '  ', new AbortController().signal,
+      async () => {
+        calledWithoutKey = true;
+        throw new Error('unexpected network request');
+      },
+    ),
+    /SDK_OPENROUTER_KEY_MISSING/,
+  );
+  assert.equal(calledWithoutKey, false);
+  await assert.rejects(
+    openRouterGenerationCostMicros(
+      'gen-test-123', 'synthetic-key', new AbortController().signal,
+      async () => Response.json({ data: { id: 'gen-other', model: 'test-model', total_cost: 0 } }),
+    ),
+    /SDK_OPENROUTER_USAGE_ID_MISMATCH/,
+  );
 });
 
 test('path policy rejects traversal, metadata, automation and control characters', () => {
@@ -152,8 +193,19 @@ function fakeDatabase(template: unknown = null, source = false) {
         }
         return { count: data.length };
       },
+      updateMany: async ({ where, data }: {
+        where: { eventId: string; runId: string };
+        data: Record<string, unknown>;
+      }) => {
+        const row = state.usage.find(item => item.eventId === where.eventId && item.runId === where.runId);
+        if (!row) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      },
     },
     projectTask: {
+      findUnique: async () => ({ id: 'task1', parentTaskId: null }),
+      update: async () => ({ id: 'task1' }),
       updateMany: async () => ({ count: 1 }),
       findUniqueOrThrow: async () => context().task,
     },
@@ -188,6 +240,54 @@ test('claim is serialized, conditional, ordered, leased and never steals active 
   assert.equal(await claimTaskRun(database), null);
 });
 
+test('expired SDK leases are reaped as failed and are never automatically retried', async () => {
+  const leaseToken = randomUUID();
+  const run = {
+    id: 'expired-run', status: 'RUNNING', leaseToken,
+    leaseExpiresAt: new Date(Date.now() - 60_000), cancelRequested: false,
+  };
+  let taskStatus: string | undefined;
+  const tx = {
+    taskRun: {
+      findFirst: async ({ where }: { where: Record<string, unknown> }) =>
+        where.id === run.id && where.status === run.status && where.leaseToken === run.leaseToken
+          ? { cancelRequested: run.cancelRequested } : null,
+      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+        if (where.id !== run.id || where.status !== run.status || where.leaseToken !== run.leaseToken) {
+          return { count: 0 };
+        }
+        Object.assign(run, data);
+        return { count: 1 };
+      },
+    },
+    projectTask: {
+      findUniqueOrThrow: async () => ({ githubStageId: null, botId: 'bot1', userId: 'owner' }),
+      findUnique: async () => ({ id: 'task1', parentTaskId: null }),
+      update: async ({ data }: { data: { status: string } }) => {
+        taskStatus = data.status;
+        return {};
+      },
+    },
+    $queryRaw: async () => [],
+  };
+  const prisma = {
+    taskRun: {
+      findFirst: async () => run.status === 'RUNNING' &&
+        run.leaseExpiresAt !== null && run.leaseExpiresAt <= new Date() ? { ...run } : null,
+    },
+    $transaction: async <T>(callback: (transaction: typeof tx) => Promise<T>) => callback(tx),
+  } as unknown as PrismaClient;
+  const removed: string[] = [];
+
+  assert.equal(await reapExpiredTaskRun(prisma, async name => { removed.push(name); }), true);
+  assert.deepEqual(removed, [`ccc-sdk-task-${leaseToken}`]);
+  assert.equal(run.status, 'FAILED');
+  assert.equal(run.leaseToken, null);
+  assert.equal(taskStatus, 'TODO');
+  assert.equal(await reapExpiredTaskRun(prisma, async name => { removed.push(name); }), false);
+  assert.equal(removed.length, 1);
+});
+
 test('injected execution records proposals only after cleanup; events contain no model content or tokens', async () => {
   const { database, state } = fakeDatabase({
     roleId: '3d-modeler',
@@ -196,14 +296,21 @@ test('injected execution records proposals only after cleanup; events contain no
   }, true);
   let stopped = false;
   const result = await processTaskRun({
-    prisma: database, encryptionKey, env: { SDK_TASK_EXECUTION_ENABLED: 'true', COPILOT_GITHUB_TOKEN: 'central-token-must-not-be-used' },
+    prisma: database, encryptionKey, env: {
+      SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+    },
+    fetcher: async input => {
+      const id = new URL(String(input)).searchParams.get('id');
+      return Response.json({ data: { id, model: 'google/gemini-3.8-flash', total_cost: 0.000123 } });
+    },
     repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [file('a.txt')] }),
     sandboxFactory: () => ({
       start: async () => {}, request: async () => ({}), snapshot: async () => [file('a.txt', 'changed')],
       stop: async () => { stopped = true; },
     }),
     sessionRunner: async (input) => {
-      assert.equal(input.token, token);
+      assert.equal('token' in input, false);
+      assert.equal(input.openRouterApiKey, 'synthetic-openrouter-key');
       const { botInstructions } = JSON.parse(input.prompt);
       assert.match(botInstructions, /Pakiety: role:3d-modeler, skill:blender, skill:low-poly-modeling/);
       assert.match(botInstructions, /Pakiet skilla: low-poly-modeling/);
@@ -213,7 +320,8 @@ test('injected execution records proposals only after cleanup; events contain no
       await input.onProgress();
       const usage = {
         eventId: randomUUID(), model: 'test-model', inputTokens: 123,
-        outputTokens: 45, billingMultiplier: 0.5, occurredAt: new Date().toISOString(),
+        outputTokens: 45, providerCallId: 'gen-test-123', billingMultiplier: 0.5,
+        occurredAt: new Date().toISOString(),
       };
       assert.ok(input.onUsage);
       await input.onUsage(usage);
@@ -231,12 +339,14 @@ test('injected execution records proposals only after cleanup; events contain no
   assert.equal(state.usage.length, 2);
   assert.equal(state.usage[0]?.accountId, 'source-current');
   assert.equal(state.usage[0]?.inputTokens, 123);
+  assert.equal(state.usage[0]?.providerCostMicros, 123n);
+  assert.equal(state.usage[0]?.model, 'google/gemini-3.8-flash');
   assert.equal((state.run.changes as unknown as { status: string }[])[0].status, 'modified');
   assert.ok(!JSON.stringify(state.events).includes(token));
   assert.ok(!state.updates.some((update) => ['APPROVED', 'PUSHED', 'PR_OPENED'].includes(String(update.status))));
 });
 
-test('Source execution switches from exhausted quota only to a fresh, writable account for the same repository', async () => {
+test('Source execution uses the central provider without requiring Copilot quota', async () => {
   const { database, state } = fakeDatabase();
   const now = new Date();
   const freshQuota = (usedRequests: number, remainingPercentage: number) => ({
@@ -256,7 +366,7 @@ test('Source execution switches from exhausted quota only to a fresh, writable a
       },
     },
   });
-  let selectedAccountId = 'source-current';
+  const selectedAccountId = 'source-current';
   const currentAccount = {
     id: 'source-current', userId: 'owner', status: 'ACTIVE', tokenExpiresAt: null,
     encryptedAccessToken: encryptedToken(), createdAt: new Date(0),
@@ -267,31 +377,21 @@ test('Source execution switches from exhausted quota only to a fresh, writable a
     encryptedAccessToken: encryptSecret('alternate-fixture-token', encryptionKey),
     createdAt: new Date(1), sdkMetadata: freshQuota(10, 90),
   };
-  const accessChecks: string[] = [];
-  const audits: Record<string, unknown>[] = [];
   Object.assign(database, {
     sourceWorkspace: {
       findUnique: async () => ({
         adminUserId: 'owner', githubAccountId: selectedAccountId,
       }),
-      updateMany: async ({ where, data }: {
-        where: { githubAccountId: string };
-        data: { githubAccountId: string };
-      }) => {
-        if (where.githubAccountId !== selectedAccountId) return { count: 0 };
-        selectedAccountId = data.githubAccountId;
-        return { count: 1 };
-      },
     },
     gitHubAccount: { findMany: async () => [currentAccount, alternateAccount] },
-    project: { updateMany: async () => ({ count: 1 }) },
-    auditEvent: { create: async ({ data }: { data: Record<string, unknown> }) => { audits.push(data); } },
   });
-  let sessionToken = '';
+  let sessionApiKey = '';
   await processTaskRun({
-    prisma: database, encryptionKey, env: { SDK_TASK_EXECUTION_ENABLED: 'true' },
+    prisma: database, encryptionKey, env: {
+      SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+    },
     repositoryReader: async (input) => {
-      assert.equal(input.token, 'alternate-fixture-token');
+      assert.equal(input.token, token);
       return { baseSha: 'a'.repeat(40), files: [] };
     },
     sandboxFactory: () => ({
@@ -299,27 +399,44 @@ test('Source execution switches from exhausted quota only to a fresh, writable a
       stop: async () => {},
     }),
     sessionRunner: async (input) => {
-      sessionToken = input.token;
+      sessionApiKey = input.openRouterApiKey;
+      assert.equal('token' in input, false);
       return { sessionId: randomUUID(), testsPassed: true };
     },
-    discoverAccountMetadata: async () => {
-      throw new Error('Fresh cached quota should avoid another metadata request.');
-    },
-    verifyRepository: async (input) => {
-      accessChecks.push(`${input.githubAccountId}:${input.repository}`);
-      return {
-        githubAccountId: input.githubAccountId,
-        repositoryId: '1',
-        repository: input.repository,
-        defaultBranch: 'main',
-      };
+  });
+  assert.equal(sessionApiKey, 'synthetic-openrouter-key');
+  assert.equal(selectedAccountId, 'source-current');
+  assert.equal(state.run.status, 'AWAITING_REVIEW');
+});
+
+test('Source execution fails closed when the configured GitHub account changes', async () => {
+  const { database, state } = fakeDatabase(undefined, true);
+  Object.assign(database, {
+    sourceWorkspace: {
+      findUnique: async ({ select }: { select: { id?: boolean } }) => select.id
+        ? { id: 'source' }
+        : { adminUserId: 'owner', githubAccountId: 'source-replaced' },
     },
   });
-  assert.equal(sessionToken, 'alternate-fixture-token');
-  assert.equal(selectedAccountId, 'source-alternate');
-  assert.deepEqual(accessChecks, ['source-alternate:owner/repo']);
-  assert.ok(audits.some((audit) => audit.action === 'SOURCE_GITHUB_ACCOUNT_FAILOVER'));
-  assert.equal(state.run.status, 'AWAITING_REVIEW');
+  let repositoryRead = false;
+  await processTaskRun({
+    prisma: database, encryptionKey, env: {
+      SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+    },
+    repositoryReader: async () => {
+      repositoryRead = true;
+      return { baseSha: 'a'.repeat(40), files: [] };
+    },
+    sandboxFactory: () => ({
+      start: async () => {}, request: async () => ({}), snapshot: async () => [],
+      stop: async () => {},
+    }),
+    sessionRunner: async () => ({ sessionId: randomUUID(), testsPassed: true }),
+  });
+  assert.equal(repositoryRead, false);
+  assert.equal(state.run.status, 'FAILED');
+  assert.equal(state.run.errorCode, 'SOURCE_ACCOUNT_CHANGED');
+  assert.ok(!state.updates.some(update => update.status === 'AWAITING_REVIEW'));
 });
 
 test('disabled execution does not touch storage or SDK', async () => {
@@ -333,7 +450,9 @@ test('cancellation and secret-bearing output never become reviewable results', a
     const { database, state } = fakeDatabase();
     let stopped = false;
     await processTaskRun({
-      prisma: database, encryptionKey, env: { SDK_TASK_EXECUTION_ENABLED: 'true', COPILOT_GITHUB_TOKEN: token },
+      prisma: database, encryptionKey, env: {
+        SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+      },
       repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [] }),
       sandboxFactory: () => ({
         start: async () => {}, request: async () => ({}), snapshot: async () => [file('leak', token)],
@@ -353,7 +472,9 @@ test('cancellation and secret-bearing output never become reviewable results', a
 test('configured service credentials are rejected from proposed repository changes', async () => {
   const { database, state } = fakeDatabase();
   await processTaskRun({
-    prisma: database, encryptionKey, env: { SDK_TASK_EXECUTION_ENABLED: 'true', COPILOT_GITHUB_TOKEN: token },
+    prisma: database, encryptionKey, env: {
+      SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+    },
     repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [] }),
     sandboxFactory: () => ({
       start: async () => {}, request: async () => ({}),
@@ -370,7 +491,9 @@ test('lease loss cannot publish results and cleanup failure cannot release capac
   for (const failCleanup of [false, true]) {
     const { database, state } = fakeDatabase();
     const execution = processTaskRun({
-      prisma: database, encryptionKey, env: { SDK_TASK_EXECUTION_ENABLED: 'true', COPILOT_GITHUB_TOKEN: token },
+      prisma: database, encryptionKey, env: {
+        SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key',
+      },
       repositoryReader: async () => ({ baseSha: 'a'.repeat(40), files: [] }),
       sandboxFactory: () => ({
         start: async () => {}, request: async () => ({}), snapshot: async () => [],
@@ -548,7 +671,10 @@ test('heartbeat signals are ready only for fresh, explicitly ready local worker'
     let jobs = 0;
     await runTaskRunWorker({
       prisma: {} as PrismaClient, encryptionKey, signal: controller.signal,
-      env: { SDK_TASK_EXECUTION_ENABLED: String(enabled) },
+      env: {
+        SDK_TASK_EXECUTION_ENABLED: String(enabled),
+        OPENROUTER_API_KEY: enabled ? 'synthetic-openrouter-key' : '',
+      },
       heartbeat: { upsert: async ({ create }) => { snapshots.push(create); } },
       executeServiceAdapter: async () => ({}),
       healthProbe: async () => [...sandboxToolNames, ...externalProviderIds.map((provider) => `provider:${provider}`)],
@@ -574,10 +700,22 @@ test('sandbox probe timeouts report a safe, actionable worker error code', async
     prisma: {} as PrismaClient,
     encryptionKey,
     signal: controller.signal,
-    env: { SDK_TASK_EXECUTION_ENABLED: 'true' },
+    env: { SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: 'synthetic-openrouter-key' },
     heartbeat: { upsert: async () => {} },
     healthProbe: async () => { throw new DOMException('probe timed out', 'TimeoutError'); },
   }), /SDK_TASK_SANDBOX_TIMEOUT/);
+});
+
+test('enabled worker refuses readiness without the central OpenRouter key', async () => {
+  const controller = new AbortController();
+  await assert.rejects(runTaskRunWorker({
+    prisma: {} as PrismaClient,
+    encryptionKey,
+    signal: controller.signal,
+    env: { SDK_TASK_EXECUTION_ENABLED: 'true' },
+    heartbeat: { upsert: async () => {} },
+    healthProbe: async () => { throw new Error('Must not probe without provider credentials.'); },
+  }), /SDK_OPENROUTER_KEY_MISSING/);
 });
 
 test('real Docker sandbox probes and runs installed tools without exposing host resources', {

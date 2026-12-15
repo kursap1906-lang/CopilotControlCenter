@@ -123,6 +123,7 @@ export async function runTaskRunWorker(options: ProcessTaskRunOptions & {
         if (state !== 'disabled') { state = 'disabled'; await heartbeat(); }
       } else {
         if (!options.encryptionKey) throw new Error('SDK_TASK_KEY_MISSING');
+        if (!env.OPENROUTER_API_KEY?.trim()) throw new Error('SDK_OPENROUTER_KEY_MISSING');
         if (state !== 'ready') {
           const probed = await (options.healthProbe ?? probeTaskSandbox)();
           const assignments = [...externalProviderIds, ...localToolProviderIds].map(provider => ({

@@ -119,3 +119,50 @@ test('rejects malformed tasks and invalid path components without making request
   );
   assert.equal(requestCount, 1);
 });
+
+test('recovers a lost task-create response only from the exact marker and expected branch', async () => {
+  const requests: string[] = [];
+  const provider = new GitHubCopilotProvider(async input => {
+    const url = String(input);
+    requests.push(url);
+    if (url.includes('/tasks?')) {
+      return Response.json({
+        tasks: [{
+          id: 'task_recovered',
+          state: 'in_progress',
+          created_at: '2026-12-13T10:00:00Z',
+          artifacts: [{
+            provider: 'github',
+            type: 'branch',
+            data: { head_ref: 'ccc/leader-team' },
+          }],
+        }],
+      });
+    }
+    return Response.json({
+      id: 'task_recovered',
+      state: 'in_progress',
+      created_at: '2026-12-13T10:00:00Z',
+      sessions: [{
+        id: 'session_recovered',
+        state: 'in_progress',
+        created_at: '2026-12-13T10:00:00Z',
+        head_ref: 'ccc/leader-team',
+        prompt: 'CCC recovery marker: 69b5a398-fb0d-4ed8-b8c9-2865c8e1e544',
+      }],
+    });
+  });
+
+  const matches = await provider.findTasksForRecovery!({
+    accessToken: 'user-token',
+    repository: 'octo-org/control-center',
+    marker: 'CCC recovery marker: 69b5a398-fb0d-4ed8-b8c9-2865c8e1e544',
+    headBranch: 'ccc/leader-team',
+    createdAfter: '2026-12-13T09:58:00Z',
+  });
+
+  assert.deepEqual(matches.map(task => task.id), ['task_recovered']);
+  assert.match(requests[0]!, /\/agents\/repos\/octo-org\/control-center\/tasks\?/);
+  assert.match(requests[0]!, /since=2026-12-13T09%3A58%3A00Z/);
+  assert.match(requests[1]!, /\/tasks\/task_recovered$/);
+});

@@ -230,8 +230,8 @@ class _WorkspaceCostsPageState extends State<WorkspaceCostsPage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Zadania wykonuje Copilot SDK, lider korzysta z OpenRouter API; odczyt pakietów jest osobną funkcją. '
-                'Wydane kredyty AI pokazujemy osobno od limitów pakietów GitHub, bez dopisywania brakujących danych.',
+                'Zadania wykonuje Copilot SDK przez centralny OpenRouter BYOK; lider również korzysta z OpenRouter. '
+                'Odczyt pakietów GitHub jest osobną funkcją. Brakujące dane kosztów pozostają niepełne.',
               ),
               if (_loading) const LinearProgressIndicator(),
               if (_error != null)

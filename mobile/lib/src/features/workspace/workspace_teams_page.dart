@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/api.dart';
 import 'demo_collaboration.dart';
 import 'workspace_data.dart';
+import 'workspace_status.dart';
 import 'workspace_files_panel.dart';
 import 'workspace_projects_page.dart';
 import 'workspace_shell.dart';
@@ -655,7 +656,16 @@ class _TeamBotPreview extends StatelessWidget {
                               maxLines: 3,
                               overflow: TextOverflow.ellipsis,
                             ),
-                            trailing: Chip(label: Text(bot.status)),
+                            trailing: Chip(
+                              backgroundColor: workspaceStatusColor(bot.status)
+                                  .withValues(alpha: 0.16),
+                              label: Text(
+                                bot.status,
+                                style: TextStyle(
+                                  color: workspaceStatusColor(bot.status),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -1876,7 +1886,7 @@ class _TeamCreatorState extends State<_TeamCreator> {
                 title: 'Copilot SDK — repozytorium projektu',
                 message: project == null
                     ? 'Wybierz projekt z repozytorium.'
-                    : '${project.repository} · boty wykonawcze korzystają z Copilot SDK. Nie przypisujesz kont do botów. Dostęp GitHub jest ustawieniem projektu. Lider pozostaje na OpenRouter API.',
+                    : '${project.repository} · boty wykonawcze korzystają z Copilot SDK i centralnego klucza OpenRouter BYOK. Konto GitHub projektu daje dostęp do repozytorium; nie wymaga subskrypcji Copilot. Lider pozostaje na OpenRouter API.',
               ),
             ],
             if (project != null)

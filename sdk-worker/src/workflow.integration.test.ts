@@ -21,7 +21,7 @@ test('SDK repository workflow persists real stage transitions, reviews, messages
   context.after(async () => { await app.close(); await prisma.$disconnect(); });
   const key = randomBytes(32).toString('base64url');
   const repositoryToken = 'synthetic-project-token-for-sdk-tests';
-  const sdkToken = 'synthetic-shared-worker-token-for-sdk-tests';
+  const openRouterApiKey = 'synthetic-openrouter-key-for-sdk-tests';
   const user = await prisma.user.create({ data: {} });
   const other = await prisma.user.create({ data: {} });
   const account = await prisma.gitHubAccount.create({ data: {
@@ -53,7 +53,7 @@ test('SDK repository workflow persists real stage transitions, reviews, messages
   const fetcher: typeof fetch = async (input, options) => {
     const path = String(input).replace('https://api.github.com/repos/fixture/sdk', '');
     assert.equal(new Headers(options?.headers).get('authorization'), `Bearer ${repositoryToken}`);
-    assert.ok(!JSON.stringify(options).includes(sdkToken));
+    assert.ok(!JSON.stringify(options).includes(openRouterApiKey));
     if (options?.method) writes.push(`${options.method} ${path}`);
     if (path === `/git/commits/${'a'.repeat(40)}`) return Response.json({ tree: { sha: 'b'.repeat(40) } });
     if (path.startsWith('/git/ref/heads/')) return existingBranch
@@ -77,7 +77,9 @@ test('SDK repository workflow persists real stage transitions, reviews, messages
   const file = { path: 'dzialam.txt', contentBase64: Buffer.from('działam\n').toString('base64'), executable: false };
   const sessionId = randomUUID();
   assert.equal(await processTaskRun({
-    prisma, encryptionKey: key, env: { SDK_TASK_EXECUTION_ENABLED: 'true', COPILOT_GITHUB_TOKEN: sdkToken },
+    prisma, encryptionKey: key, env: {
+      SDK_TASK_EXECUTION_ENABLED: 'true', OPENROUTER_API_KEY: openRouterApiKey,
+    },
     repositoryReader: async input => {
       assert.equal(input.token, repositoryToken);
       assert.equal(input.repository, 'fixture/sdk');
@@ -85,7 +87,8 @@ test('SDK repository workflow persists real stage transitions, reviews, messages
     },
     sandboxFactory: () => ({ start: async () => {}, stop: async () => {}, snapshot: async () => [file], request: async () => ({}) }),
     sessionRunner: async input => {
-      assert.equal(input.token, repositoryToken);
+      assert.equal('token' in input, false);
+      assert.equal(input.openRouterApiKey, openRouterApiKey);
       assert.ok(!input.prompt.includes(repositoryToken));
       await input.onProgress();
       return { sessionId, testsPassed: true };
@@ -100,9 +103,12 @@ test('SDK repository workflow persists real stage transitions, reviews, messages
   assert.equal(approved.statusCode, 200, approved.body);
   assert.equal((await prisma.stage.findUniqueOrThrow({ where: { id: task.githubStageId! } })).status, 'APPROVED');
   assert.equal((await prisma.projectTask.findUniqueOrThrow({ where: { id: task.id } })).status, 'COMPLETED');
-  assert.match((await prisma.botMessage.findUniqueOrThrow({ where: { eventKey: `sdk-run:${id}:approved` } })).content, /Etap został ukończony/);
+  assert.match((await prisma.botMessage.findUniqueOrThrow({ where: { eventKey: `sdk-run:${id}:approved` } })).content, /Etap został zatwierdzony, sprawdzony i opublikowany/);
   assert.equal(await prisma.notification.count({ where: { userId: user.id, type: 'SDK_TASK_COMPLETED' } }), 1);
-  assert.equal((await app.inject({ method: 'POST', url: `/api/workspace/runs/${id}/push`, payload: {} })).statusCode, 200);
+  const pushedRun = await prisma.taskRun.findUniqueOrThrow({ where: { id } });
+  assert.equal(pushedRun.status, 'PUSHED');
+  assert.equal(pushedRun.branchName, `ccc/run-${id}`);
+  assert.ok(pushedRun.pushedCommitSha);
   assert.equal((await app.inject({ method: 'POST', url: `/api/workspace/runs/${id}/pull-request`, payload: {} })).statusCode, 200);
   assert.equal((await prisma.taskRun.findUniqueOrThrow({ where: { id } })).status, 'PR_OPENED');
   assert.ok(writes.every(path => !path.includes('/merge') && !path.includes('/heads/main')));

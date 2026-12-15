@@ -2,7 +2,7 @@
 
 Konfiguracja AI: [OpenRouter - instrukcja wdrozenia](docs/openrouter-konfiguracja.md).
 Lider, chat, dokumenty i planowanie korzystaja z OpenRouter; wykonawcy kodu
-pozostaja na Copilot SDK.
+korzystaja z Copilot SDK w trybie BYOK, z centralnym kluczem OpenRouter.
 
 Aplikacja Flutter do zarządzania kontami GitHub, botami, repozytoriami i etapami
 projektu z jawną akceptacją. API Fastify przechowuje dane w PostgreSQL.
@@ -103,11 +103,10 @@ również nazwę Startu. Zakładka Dokumenty jest ukryta tylko w Source —
 zwykłe projekty zachowują do niej dostęp.
 
 W panelu administratora Source → Statystyki botów widać zadania, wykonawców
-i zapisane użycie modeli. Copilot SDK zapisuje przyszłe zdarzenia użycia;
-starszych danych nie można odtworzyć, a brakujące wartości są oznaczane jako
-niedostępne lub niepełne. Mnożnik Copilot nie jest kosztem w dolarach.
-Limity GitHub pochodzą z ostatniego odczytu metadanych konta. Koszty analiz
-OpenRouter dotyczą zapisanych operacji koordynatora, nie całego konta.
+i zapisane użycie modeli. TaskRun używa centralnego OpenRouter przez BYOK;
+potwierdzony koszt generacji jest zapisywany oddzielnie od mnożnika SDK.
+Brakujące koszty pozostają niepełne, a nie zerowe. Limity Copilot z metadanych
+GitHub są informacyjne i nie blokują wykonania zadań.
 Opcjonalny `OPENROUTER_MANAGEMENT_KEY` umożliwia administratorowi odczyt
 salda całego konta OpenRouter (nie tylko Source). Jest to uprzywilejowany klucz:
 skonfiguruj go wyłącznie w chronionym środowisku serwera, nigdy w kodzie,
@@ -745,23 +744,29 @@ nieokreślony, a postęp bota to liczba ukończonych zadań / przydzielonych.
 Brak uprawnień, sekretów, nowe koszty i niebezpieczne operacje blokują etap;
 akceptacja na końcu nie jest zgodą na ich wcześniejsze wykonanie.
 
-Stan i dzierżawy są trwałe w PostgreSQL. Niepotwierdzone zgłoszenie/merge
-nie są automatycznie powtarzane. **Wyjaśnij zapis na GitHub** weryfikuje
-istniejącą sesję/PR. Zatrzymanie koordynacji nie anuluje już wysłanej sesji.
-Ręczne starty/statusy są zablokowane podczas koordynacji.
+Stan i dzierżawy są trwałe w PostgreSQL. Przy **Starcie zespołu** system
+automatycznie uzgadnia niepotwierdzoną wysyłkę: wznawia dokładnie znalezione
+zadanie, a brak zadania ponawia wyłącznie po 10 minutach, gdy nie ma PR,
+gałąź nie zawiera własnych commitów, a zadanie Road Map się nie zmieniło.
+Niepewne planowanie, przegląd i scalanie nie są ponawiane; niejednoznaczny
+stan pozostaje zablokowany. **Sprawdź zadanie na GitHub** jest ręczną opcją
+awaryjną. Zatrzymanie koordynacji nie anuluje już wysłanej sesji. Ręczne
+starty/statusy są zablokowane podczas koordynacji.
 
 API: `GET|PUT /api/workspace/teams/:id/roadmap`,
 `GET /api/workspace/teams/:id/execution`,
 `POST /api/workspace/teams/:id/execution/{start,approve-milestone,revise-milestone,preview,release,stop,resume,reconcile}`.
 Mutacje wymagają sesji i CSRF. Road Map używa wersji `Team.updatedAt`.
 Migracja `20261027001000_team_execution` dodaje roadmapę i trwałe wykonania.
-Rzeczywiste wykonanie aplikacji użytkownika wymaga uprawnienia Copilot
-workera i oddzielnego sprawdzenia wyników oraz testów konkretnego zadania.
+Rzeczywiste wykonanie aplikacji użytkownika wymaga skonfigurowanego centralnego
+klucza OpenRouter na workerze oraz oddzielnego sprawdzenia wyników i testów
+konkretnego zadania.
 
 ### Panel i wykonawcy Copilot SDK
 
 Konfiguracja krok po kroku: [Copilot SDK — konfiguracja](docs/copilot-sdk-konfiguracja.md).
-Bot należy do projektu (`projectId`), nie konta GitHub. Lider pozostaje na OpenAI API.
+Bot należy do projektu (`projectId`), nie konta GitHub. Lider i wykonawcy
+korzystają z centralnego OpenRouter; wykonawcy nie wymagają subskrypcji Copilot.
 
 - Pulpit ponownie zawiera kafelki botów, otwartych/zakończonych zadań,
   oczekujących akceptacji i przejście do kosztów. Nieznane faktury i salda
@@ -774,8 +779,8 @@ Bot należy do projektu (`projectId`), nie konta GitHub. Lider pozostaje na Open
   Podgląd obejmuje pliki, testy i zdarzenia. Po zatwierdzeniu wyniku backend
   automatycznie publikuje zmiany na osobnej gałęzi; przy błędzie można ponowić
   publikację. Utworzenie PR wymaga osobnego kroku. Main nie jest scalany automatycznie.
-  Wymagane są flaga wykonania, świeży heartbeat, centralne uwierzytelnienie
-  SDK i dostęp integracji projektu do repozytorium — nie GitHub Agent Tasks API.
+  Wymagane są flaga wykonania, świeży heartbeat, centralny klucz OpenRouter
+  oraz dostęp integracji projektu do repozytorium — nie GitHub Agent Tasks API.
 - **Zespoły AI → Podgląd botów** pokazuje kafelki botów i statystyki składu
   zespołu, bez zadań i repozytorium. Podgląd pracy, aktywne zadania, Road Mapę
   oraz uruchamianie botów otwiera się w szczegółach projektu. Aktywne
@@ -857,8 +862,8 @@ Push publikuje kod; staging wdrażany jest osobno, nie automatycznie przez Git.
 
 ## Zasoby VPS i pięć botów SDK
 
-Modele działają u dostawcy Copilot, natomiast narzędzia, pliki i testy SDK
-wykonuje izolowany worker. Runner obsługuje jedno zadanie naraz; poniższe
+Modele działają przez centralnego dostawcę OpenRouter, natomiast narzędzia,
+pliki i testy SDK wykonuje izolowany worker. Runner obsługuje jedno zadanie naraz; poniższe
 szacunki nie są deklaracją równoległego uruchomienia pięciu botów.
 
 Poniższe wartości są szacunkiem do planowania, nie wynikiem testu obciążenia
@@ -884,13 +889,13 @@ repozytorium i testów. Współbieżność musi być kontrolowana przez kolejkę
 sama zmiana parametrów VPS nie uruchomi pięciu sesji w aplikacji.
 
 Obecny host ma 2 vCPU, około 4 GB RAM i 38 GB dysku. Służy do stagingu;
-nie jest przeznaczony do pięciu równoległych buildów. Wykonawca zadań SDK
-i wielobotowy test obciążenia nie są jeszcze gotowe.
+nie jest przeznaczony do pięciu równoległych buildów. Wykonawca SDK pracuje
+pojedynczo; wielobotowego testu obciążenia nie wykonano.
 
 Warunkiem pełnego testu end-to-end, oprócz zasobów, są: wdrożony wykonawca
 SDK i sandboxy dla wybranych technologii, kontrolowana instalacja zależności,
-autoryzowane konta GitHub z dostępem do repozytorium i uprawnieniami Copilot
-wymaganymi przez SDK, poprawny OAuth callback, dostęp do usług dostawców,
+autoryzowane konta GitHub z dostępem do repozytorium, centralny klucz OpenRouter,
+poprawny OAuth callback, dostęp do usług dostawców,
 CI/preview oraz jawne zatwierdzenie zmian przed pushem/PR. Test powinien
 objąć zadanie z przeglądarki, rzeczywistą edycję i testy w sandboxie, zapis
 logów/diffu, odrzucenie lub zatwierdzenie, push, PR, CI dla tego samego SHA,
@@ -1274,7 +1279,8 @@ typowane RPC `models.list` / `models.listTokenPriceUnits` / `account.getQuota`; 
 account” nie jest dowodem autoryzacji tego konta. Brak ceny pozostaje brakiem
 danych, a nie darmowym modelem. Broker wymaga systemowego magazynu certyfikatów
 CA (obraz runtime go zawiera; obraz migratora nie). Nie wolno wyłączać
-weryfikacji TLS. Rozliczenia GitHub/Copilot są odrębne od limitu OpenAI.
+weryfikacji TLS. Odczyt limitu Copilot służy wyłącznie do prezentacji metadanych;
+koszty wykonania SDK pochodzą z potwierdzonych generacji OpenRouter.
 
 ### Diagnostyka prawdziwego SDK
 
@@ -1300,9 +1306,9 @@ Test nie wykonuje commita, pusha ani PR.
 Po rzeczywistym wykonaniu raport zawiera identyfikator sesji, SHA commita,
 liczbę wywołań narzędzia i hash zweryfikowanego pliku. Osobny skrypt `record.ts`
 waliduje raport i zapisuje wynik w audycie właściwego konta; sam tekst odpowiedzi
-modelu nie wystarcza do sukcesu. To test techniczny, nie gotowa usługa wykonywania
-zadań: kolejka, trwałe sesje instancji i przyciski głównego UI pozostają do
-podłączenia. Brak automatycznego startu lub ogólnego endpointu diagnostycznego.
+modelu nie wystarcza do sukcesu. Ten administracyjny smoke test jest oddzielny
+od produkcyjnego TaskRun workera opisanego wyżej; nie jest dowodem live testu
+nowej ścieżki BYOK ani automatycznego workflow Source.
 
 ```bash
 cd sdk-worker

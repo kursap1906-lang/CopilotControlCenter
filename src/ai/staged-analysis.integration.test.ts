@@ -9,8 +9,9 @@ import { ApiError } from '../http/errors.ts';
 import { processNextAiAnalysis } from './worker.ts';
 import { analysisModel } from './openai.ts';
 import { reserveAiAnalysis } from './budget.ts';
-import { loadTeamAnalysisSource, prepareTeamAnalysis } from './team-analysis.ts';
+import { applyTeamPlan, loadTeamAnalysisSource, prepareTeamAnalysis, teamPlanSchema } from './team-analysis.ts';
 import { registerAnalysisRoutes } from './routes.ts';
+import { assertSourceStageExecution, sourceStageFields } from '../workspace/team-execution-state.ts';
 
 test('staged analysis saves a fine Road Map first and chains per-stage task batches with retry', async context => {
   const databaseUrl = process.env.WORKSPACE_TEST_DATABASE_URL;
@@ -181,7 +182,7 @@ test('staged analysis saves a fine Road Map first and chains per-stage task batc
   assert.deepEqual(calls[1].milestoneKeys, ['login', 'profile', 'shop']);
   assert.deepEqual(calls[2].milestoneKeys, ['chat', 'final-tests']);
   const roadmap = (await prisma.team.findUniqueOrThrow({ where: { id: team.id } })).roadmap as { id: string; title: string }[];
-  assert.equal(roadmap.length, 6);
+  assert.equal(roadmap.length, 8);
   const tasksAfterFirstBatch = await prisma.projectTask.findMany({ where: { teamId: team.id } });
   assert.equal(tasksAfterFirstBatch.length, 2 + 3 * roles.length);
 
@@ -198,8 +199,11 @@ test('staged analysis saves a fine Road Map first and chains per-stage task batc
   assert.deepEqual(calls.at(-1)?.milestoneKeys, ['chat', 'final-tests']);
   const tasks = await prisma.projectTask.findMany({ where: { teamId: team.id } });
   assert.equal(tasks.length, 2 + 5 * roles.length);
-  for (const step of roadmap.slice(1)) {
-    assert.equal(tasks.filter(item => item.milestoneId === step.id).length, roles.length, step.title);
+  const generatedRoadmap = roadmap.filter(step => step.title.startsWith('Etap '));
+  assert.equal(generatedRoadmap.length, 6);
+  for (const step of generatedRoadmap) {
+    const expectedTaskCount = step.title === 'Etap analysis-research' ? 2 : roles.length;
+    assert.equal(tasks.filter(item => item.milestoneId === step.id).length, expectedTaskCount, step.title);
   }
   const retried = await prisma.aiAnalysis.findUniqueOrThrow({ where: { id: retry.json().analysis.id } });
   assert.equal(retried.status, 'COMPLETED', retried.errorMessage ?? undefined);
@@ -207,4 +211,107 @@ test('staged analysis saves a fine Road Map first and chains per-stage task batc
   assert.equal((retried.result as { nextAnalysisId?: string }).nextAnalysisId, undefined);
   const again = await app.inject({ method: 'POST', url: `/api/workspace/analyses/${first.id}/tasks`, payload: { requestKey: randomUUID() } });
   assert.equal(again.statusCode, 409);
+});
+
+test('Source leader plans persist executable stage tasks connected to Start', async context => {
+  const databaseUrl = process.env.WORKSPACE_TEST_DATABASE_URL;
+  if (!databaseUrl || new URL(databaseUrl).hostname !== 'workspace-db' || new URL(databaseUrl).pathname !== '/workspace_integration') throw new Error('Disposable integration database required.');
+  const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+  context.after(() => prisma.$disconnect());
+  const user = await prisma.user.create({ data: { tokenWallet: { create: { balanceMicros: 1_000_000_000 } } } });
+  const account = await prisma.gitHubAccount.create({ data: {
+    userId: user.id, githubUserId: randomUUID(), login: 'source-planning',
+    encryptedAccessToken: encryptSecret('synthetic-source-planning-token', Buffer.alloc(32, 9).toString('base64url')),
+  } });
+  const project = await prisma.project.create({ data: { userId: user.id, name: 'Source planning fixture' } });
+  const firstStageId = 'source-planning-stage-one';
+  const secondStageId = 'source-planning-stage-two';
+  const team = await prisma.team.create({ data: {
+    userId: user.id,
+    projectId: project.id,
+    name: `Source planning ${randomUUID()}`,
+    leaderProvider: 'OPENAI',
+    roadmap: [
+      { id: firstStageId, title: 'Stage one', description: '', fields: sourceStageFields(1, '#49B879'), dependsOn: [], status: 'PLANNED' },
+      { id: secondStageId, title: 'Stage two', description: '', fields: sourceStageFields(2, '#49B879'), dependsOn: [], status: 'PLANNED' },
+    ],
+  } });
+  await prisma.sourceWorkspace.create({
+    data: { adminUserId: user.id, projectId: project.id, githubAccountId: account.id },
+  });
+  const botData = {
+    userId: user.id, projectId: project.id, repositoryId: '1',
+    repository: 'fixture/source-planning', defaultBranch: 'main', systemPrompt: 'Plan and execute the selected Source stage.',
+  };
+  const leader = await prisma.bot.create({ data: { ...botData, name: 'OpenRouter leader' } });
+  const worker = await prisma.bot.create({ data: { ...botData, name: 'Source executor' } });
+  const root = await prisma.teamBot.create({ data: { teamId: team.id, botId: leader.id } });
+  await prisma.teamBot.create({ data: { teamId: team.id, botId: worker.id, parentId: root.id } });
+  const start = await prisma.projectTask.create({ data: {
+    userId: user.id, projectId: project.id, teamId: team.id,
+    title: 'Start Stage one', description: '', milestoneId: firstStageId,
+    isStart: true, status: 'COMPLETED', inputs: [], outputs: ['Start'],
+  } });
+  const source = await prisma.$transaction(tx => loadTeamAnalysisSource(tx, user.id, team.id));
+  const task = (key: string, title: string, dependsOn: string[], milestoneKey = 'stage-one') => ({
+    key, milestoneKey, botId: worker.id, existingTaskId: null,
+    requiredRole: 'Source executor', assignmentWarning: null, title,
+    description: 'Implement the isolated stage scope and record verification evidence.',
+    priority: 'NORMAL' as const, estimatedMinutes: 45, fileScopes: [], dependsOn, existingTaskIds: [],
+    steps: ['Inspect the current repository contract.', 'Implement and verify this stage increment.'],
+    acceptanceCriteria: ['The stage increment meets its documented behavior.', 'Regression coverage passes.'],
+    verification: ['Run targeted tests and record the result for this change.'],
+  });
+  const plan = teamPlanSchema([worker.id], 'tasks').parse({
+    summary: 'Plan the Source stage as executable tasks.',
+    milestones: [{
+      key: 'stage-one', title: 'Stage one', description: '', dueDate: null,
+      dependsOn: [], existingMilestoneId: firstStageId, taskIds: [], taskRefinements: [],
+    }],
+    tasks: [
+      task('first', 'Stage one — API', []),
+      task('second', 'Stage one — UI', ['first']),
+    ],
+  });
+  await prisma.$transaction(tx => applyTeamPlan(
+    tx, source, plan, new Map([['stage-one', firstStageId]]), randomUUID(), false, firstStageId,
+  ));
+  const tasks = await prisma.projectTask.findMany({
+    where: { teamId: team.id, milestoneId: firstStageId },
+    include: { prerequisites: { select: { dependsOnTaskId: true, outputPort: true, inputPort: true } } },
+    orderBy: { title: 'asc' },
+  });
+  const first = tasks.find(item => item.title === 'Stage one — API')!;
+  const second = tasks.find(item => item.title === 'Stage one — UI')!;
+  assert.deepEqual(first.prerequisites.map(edge => [edge.dependsOnTaskId, edge.outputPort, edge.inputPort]), [
+    [start.id, 'Start', 'Wejście'],
+  ]);
+  assert.deepEqual(second.prerequisites.map(edge => [edge.dependsOnTaskId, edge.outputPort, edge.inputPort]), [
+    [first.id, 'Wyjście', 'Wejście'],
+  ]);
+  assertSourceStageExecution(
+    (await prisma.team.findUniqueOrThrow({ where: { id: team.id } })).roadmap as Parameters<typeof assertSourceStageExecution>[0],
+    tasks.map(({ id, isStart, milestoneId, status, inputs, outputs, prerequisites }) => ({
+      id, isStart, milestoneId, status, inputs, outputs, prerequisites,
+    })),
+    firstStageId,
+    false,
+  );
+
+  const missingStartSource = await prisma.$transaction(tx => loadTeamAnalysisSource(tx, user.id, team.id));
+  const missingStartPlan = teamPlanSchema([worker.id], 'tasks').parse({
+    summary: 'Reject an executable plan without a stage entry node.',
+    milestones: [{
+      key: 'stage-two', title: 'Stage two', description: '', dueDate: null,
+      dependsOn: [], existingMilestoneId: secondStageId, taskIds: [], taskRefinements: [],
+    }],
+    tasks: [task('third', 'Stage two — API', [], 'stage-two')],
+  });
+  await assert.rejects(
+    prisma.$transaction(tx => applyTeamPlan(
+      tx, missingStartSource, missingStartPlan, new Map([['stage-two', secondStageId]]), randomUUID(), false, secondStageId,
+    )),
+    error => error instanceof ApiError && error.code === 'SOURCE_STAGE_START_REQUIRED',
+  );
+  assert.equal(await prisma.projectTask.count({ where: { teamId: team.id, title: 'Stage two — API' } }), 0);
 });

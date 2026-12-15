@@ -1949,6 +1949,15 @@ void main() {
       await _tap(tester, 'Start zespołu');
       await _tap(tester, 'Potwierdzam');
       expect(api.writes.single.path, '/workspace/teams/team-1/execution/start');
+      expect(api.writes.single.body['leaderProvider'], 'GITHUB');
+      expect(
+        api.writes.single.body['requestKey'],
+        matches(
+          RegExp(
+            r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+          ),
+        ),
+      );
       expect(find.text('Zatwierdź i przenieś do main'), findsNothing);
       api.execution = {
         'phase': 'READY',
@@ -1968,6 +1977,95 @@ void main() {
       await _tap(tester, 'Potwierdzam');
       expect(api.writes.last.path, '/workspace/teams/team-1/execution/release');
       expect(api.writes.last.body, {'sha': 'b' * 40, 'confirmed': true});
+    },
+  );
+
+  testWidgets('starting an uncertain execution uses automatic reconciliation', (
+    tester,
+  ) async {
+    final api = _TeamApi()
+      ..seedTeam('Frontend')
+      ..execution = {
+        'phase': 'STOPPED',
+        'uncertain': true,
+        'leaderProvider': 'GITHUB',
+        'items': [
+          {
+            'key': 'task-1',
+            'state': 'SUBMITTING',
+            'taskIdExternal': null,
+            'submissionMarker': null,
+            'description': 'Execute the requested work.',
+          },
+        ],
+        'events': <Object>[],
+      };
+    await _openProject(tester, api, 'Frontend');
+    Future<void> tapWithoutSettling(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    await tapWithoutSettling('Boty i uruchomienia');
+    expect(find.text('Start zespołu'), findsOneWidget);
+    expect(find.text('Zweryfikuj brak zadania i ponów'), findsNothing);
+    await tapWithoutSettling('Start zespołu');
+    await tapWithoutSettling('Potwierdzam');
+    expect(api.writes.single.path, '/workspace/teams/team-1/execution/start');
+    expect(api.writes.single.body['leaderProvider'], 'GITHUB');
+    expect(api.writes.single.body['requestKey'], isA<String>());
+  });
+
+  testWidgets(
+    'Source task corrections target only the displayed SHA and task version',
+    (tester) async {
+      const taskVersion = '2026-12-14T19:30:00.000Z';
+      final api = _TeamApi()
+        ..seedTeam('Frontend')
+        ..execution = {
+          'phase': 'READY',
+          'isSource': true,
+          'leaderProvider': 'OPENAI',
+          'milestoneId': 'source-stage',
+          'milestoneTitle': 'Source stage',
+          'milestoneApproved': false,
+          'items': <Object>[
+            {
+              'key': 'task-1',
+              'taskId': 'task-1',
+              'title': 'Validate API',
+              'description': 'Add validation and tests.',
+              'botId': 'instance-team-1-dev',
+              'approval': 'leader',
+              'state': 'COMPLETED',
+              'integratedSha': 'a' * 40,
+              'taskUpdatedAt': taskVersion,
+              'ownerAcceptanceCurrent': false,
+            },
+          ],
+          'events': <Object>[],
+          'leaderBotId': 'instance-team-1-dev',
+        };
+      await _openProject(tester, api, 'Frontend');
+      await _tap(tester, 'Boty i uruchomienia');
+      expect(find.text('Validate API · WAITING_APPROVAL'), findsOneWidget);
+      await _tap(tester, 'Poproś o poprawki do zadania');
+      const reason = 'Dodaj test regresyjny dla błędnego wejścia.';
+      await _fill(tester, 'Co należy poprawić? (min. 10 znaków)', reason);
+      await _tap(tester, 'Przekaż poprawki');
+      expect(api.writes, isEmpty);
+      await _tap(tester, 'Potwierdzam');
+      expect(
+        api.writes.single.path,
+        '/workspace/teams/team-1/execution/request-task-changes',
+      );
+      expect(api.writes.single.body, {
+        'key': 'task-1',
+        'sha': 'a' * 40,
+        'version': taskVersion,
+        'reason': reason,
+      });
     },
   );
 

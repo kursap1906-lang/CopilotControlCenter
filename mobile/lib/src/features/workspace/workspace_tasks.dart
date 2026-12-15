@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/api.dart';
 import 'workspace_data.dart';
+import 'workspace_status.dart';
 import 'workspace_shell.dart';
 import 'workspace_agent_dialog.dart';
 import 'workspace_analysis.dart';
@@ -38,6 +39,7 @@ Future<WorkspaceTaskDraft?> showWorkspaceTaskEditor(
   String? selectedAssignee,
   WorkspaceTaskDraft? initial,
   List<WorkspaceTask> availableTasks = const [],
+  List<WorkspaceSubtask> availableSubtasks = const [],
   String? taskId,
   Future<void> Function(WorkspaceTaskDraft)? onSave,
   bool allowUnassigned = false,
@@ -49,6 +51,7 @@ Future<WorkspaceTaskDraft?> showWorkspaceTaskEditor(
     selectedAssignee: selectedAssignee,
     initial: initial,
     availableTasks: availableTasks,
+    availableSubtasks: availableSubtasks,
     taskId: taskId,
     onSave: onSave,
     allowUnassigned: allowUnassigned,
@@ -98,6 +101,7 @@ class _TaskEditor extends StatefulWidget {
     required this.selectedAssignee,
     required this.initial,
     required this.availableTasks,
+    required this.availableSubtasks,
     required this.taskId,
     required this.onSave,
     required this.allowUnassigned,
@@ -106,6 +110,7 @@ class _TaskEditor extends StatefulWidget {
   final String? selectedAssignee;
   final WorkspaceTaskDraft? initial;
   final List<WorkspaceTask> availableTasks;
+  final List<WorkspaceSubtask> availableSubtasks;
   final String? taskId;
   final Future<void> Function(WorkspaceTaskDraft)? onSave;
   final bool allowUnassigned;
@@ -122,9 +127,7 @@ class _TaskEditorState extends State<_TaskEditor> {
   );
   late String? _assignee = _initialAssignee();
   late String _priority = widget.initial?.priority ?? 'NORMAL';
-  late final _dependencyIds = {
-    ...?widget.initial?.dependencyIds,
-  };
+  late final _dependencyIds = {...?widget.initial?.dependencyIds};
   late final _minutes = TextEditingController(
     text: widget.initial?.estimatedMinutes?.toString() ?? '',
   );
@@ -137,15 +140,13 @@ class _TaskEditorState extends State<_TaskEditor> {
   late final _inputs = [
     for (final input in widget.initial?.inputs ?? const <String>[])
       TextEditingController(text: input),
-    if (widget.initial == null ||
-        (widget.initial?.inputs.isEmpty ?? false))
+    if (widget.initial == null || (widget.initial?.inputs.isEmpty ?? false))
       TextEditingController(text: 'Wejście'),
   ];
   late final _outputs = [
     for (final output in widget.initial?.outputs ?? const <String>[])
       TextEditingController(text: output),
-    if (widget.initial == null ||
-        (widget.initial?.outputs.isEmpty ?? false))
+    if (widget.initial == null || (widget.initial?.outputs.isEmpty ?? false))
       TextEditingController(text: 'Wyjście'),
   ];
   bool _saving = false;
@@ -387,7 +388,9 @@ class _TaskEditorState extends State<_TaskEditor> {
                       contentPadding: EdgeInsets.zero,
                       value: _dependencyIds.contains(task.id),
                       title: Text(task.title),
-                      subtitle: Text(workspaceTaskStatuses[task.status] ?? task.status),
+                      subtitle: Text(
+                        workspaceTaskStatuses[task.status] ?? task.status,
+                      ),
                       onChanged: _saving
                           ? null
                           : (selected) => setState(() {
@@ -395,6 +398,37 @@ class _TaskEditorState extends State<_TaskEditor> {
                                 _dependencyIds.add(task.id);
                               } else {
                                 _dependencyIds.remove(task.id);
+                              }
+                            }),
+                    ),
+                ],
+                if (widget.availableSubtasks.any(
+                  (subtask) => subtask.id != widget.taskId,
+                )) ...[
+                  const SizedBox(height: 12),
+                  const Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Zależne od — subtaski do ukończenia wcześniej',
+                    ),
+                  ),
+                  for (final subtask in widget.availableSubtasks.where(
+                    (subtask) => subtask.id != widget.taskId,
+                  ))
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: _dependencyIds.contains(subtask.id),
+                      title: Text('${subtask.number}. ${subtask.title}'),
+                      subtitle: Text(
+                        workspaceTaskStatuses[subtask.status] ?? subtask.status,
+                      ),
+                      onChanged: _saving
+                          ? null
+                          : (selected) => setState(() {
+                              if (selected == true) {
+                                _dependencyIds.add(subtask.id);
+                              } else {
+                                _dependencyIds.remove(subtask.id);
                               }
                             }),
                     ),
@@ -772,9 +806,7 @@ class _WorkspaceTeamTasksState extends State<WorkspaceTeamTasks> {
                     Text(
                       'Status: ${workspaceTaskStatuses[task.status]} — aktualizowany przez bota',
                       style: TextStyle(
-                        color: task.status == 'COMPLETED'
-                            ? Colors.green
-                            : null,
+                        color: workspaceStatusColor(task.status),
                       ),
                     ),
                     if (!task.isStart)

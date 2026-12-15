@@ -134,9 +134,10 @@ try {
     });
   }
   const message = redactError(error, repositoryToken);
+  const providerKey = process.env.OPENROUTER_API_KEY;
   console.error(JSON.stringify({
     verified: false, phase, runId,
-    error: process.env.COPILOT_GITHUB_TOKEN ? message.replaceAll(process.env.COPILOT_GITHUB_TOKEN, '[REDACTED]') : message,
+    error: providerKey ? message.replaceAll(providerKey, '[REDACTED]') : message,
   }));
   process.exitCode = 1;
 } finally {

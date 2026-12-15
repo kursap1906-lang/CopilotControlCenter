@@ -302,6 +302,12 @@ typedef WorkspaceSubtask = ({
   String priority,
   String? botId,
   String? executionPrompt,
+  int? estimatedMinutes,
+  List<String> acceptanceCriteria,
+  List<String> fileScopes,
+  List<String> inputs,
+  List<String> outputs,
+  List<String> dependencyIds,
 });
 typedef WorkspaceTaskConnection = ({
   String dependsOnTaskId,
@@ -752,6 +758,21 @@ WorkspaceTask parseWorkspaceTask(Object? value) {
         : (x: (x as num).toDouble(), y: (y as num).toDouble()),
     subtasks: _list(task['subtasks'] ?? [], (value) {
       final subtask = _object(value);
+      final estimatedMinutes = subtask['estimatedMinutes'] == null
+          ? null
+          : _integer(subtask['estimatedMinutes']);
+      final acceptanceCriteria = _list(
+        subtask['acceptanceCriteria'] ?? [],
+        _text,
+      );
+      if ((estimatedMinutes != null &&
+              (estimatedMinutes < 1 || estimatedMinutes > 10080)) ||
+          acceptanceCriteria.length > 10 ||
+          acceptanceCriteria.any(
+            (item) => item.trim().isEmpty || item.length > 700,
+          )) {
+        _invalidResponse();
+      }
       return (
         id: _id(subtask['id']),
         number: _integer(subtask['subtaskNumber']),
@@ -771,6 +792,15 @@ WorkspaceTask parseWorkspaceTask(Object? value) {
         }),
         botId: _nullableId(subtask['botId']),
         executionPrompt: _nullableText(subtask['executionPrompt']),
+        estimatedMinutes: estimatedMinutes,
+        acceptanceCriteria: acceptanceCriteria,
+        fileScopes: _list(subtask['fileScopes'] ?? [], _text),
+        inputs: _list(subtask['inputs'] ?? [], _text),
+        outputs: _list(subtask['outputs'] ?? [], _text),
+        dependencyIds: _list(subtask['prerequisites'] ?? [], (edge) {
+          final dependency = _object(edge);
+          return _id(dependency['dependsOnTaskId']);
+        }),
       );
     }),
   );

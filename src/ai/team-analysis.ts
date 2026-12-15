@@ -9,7 +9,7 @@ import { buildAnalysisRequest, type AnalysisInput, type AnalysisModel } from './
 import { reserveAiAnalysisInTransaction } from './budget.ts';
 import { TokenQuoteRequired } from './token-quotes.ts';
 import { retrieveProjectKnowledge } from './project-knowledge.ts';
-import { ensureRequiredProjectRoadmap, orderRoadmapTasks, roadmapSchema, requiredProjectRoadmap, taskFileScopePattern, taskFileScopesSchema } from '../workspace/team-execution-state.ts';
+import { ensureRequiredProjectRoadmap, orderRoadmapTasks, roadmapSchema, requiredProjectRoadmap, sourceGraphStages, taskFileScopePattern, taskFileScopesSchema, validateSourceTaskGraph } from '../workspace/team-execution-state.ts';
 import { reservedJobModel } from './model-router.ts';
 
 const maximumFiles = 100;
@@ -1104,6 +1104,64 @@ export async function applyTeamPlan(
     }
     keyedIds.set(task.key, created.id);
     if (task.botId) previousByBot.set(assigneeScope, created.id);
+  }
+  const sourceWorkspace = await tx.sourceWorkspace.findUnique({
+    where: { projectId },
+    select: { id: true },
+  });
+  if (sourceWorkspace && taskIds.length) {
+    const sourceStageIds = sourceGraphStages(roadmapSchema.parse(source.team.roadmap)).map(stage => stage.id);
+    const stageTasks = await tx.projectTask.findMany({
+      where: { id: { in: taskIds }, milestoneId: { in: sourceStageIds } },
+      select: { id: true, milestoneId: true, inputs: true, prerequisites: { select: { id: true } } },
+    });
+    if (stageTasks.length) {
+      const starts = await tx.projectTask.findMany({
+        where: { teamId: source.team.id, isStart: true, milestoneId: { in: sourceStageIds } },
+        select: { id: true, milestoneId: true, outputs: true },
+      });
+      const startsByMilestone = new Map<string, typeof starts[number]>();
+      for (const start of starts) {
+        if (!start.milestoneId || startsByMilestone.has(start.milestoneId)) {
+          throw new ApiError(409, 'SOURCE_STAGE_START_INVALID', 'Każdy etap Source musi mieć dokładnie jeden węzeł Start.');
+        }
+        startsByMilestone.set(start.milestoneId, start);
+      }
+      for (const task of stageTasks) {
+        if (task.prerequisites.length) continue;
+        const start = task.milestoneId ? startsByMilestone.get(task.milestoneId) : undefined;
+        if (!start) {
+          throw new ApiError(409, 'SOURCE_STAGE_START_REQUIRED', 'Przed zapisaniem planu Source dodaj węzeł Start do każdego etapu z nowymi zadaniami.');
+        }
+        await tx.taskDependency.create({
+          data: {
+            taskId: task.id,
+            dependsOnTaskId: start.id,
+            outputPort: start.outputs[0] ?? 'Start',
+            inputPort: task.inputs[0] ?? 'Wejście',
+          },
+        });
+      }
+      const graphTasks = await tx.projectTask.findMany({
+        where: { teamId: source.team.id, parentTaskId: null, milestoneId: { in: sourceStageIds } },
+        select: {
+          id: true, isStart: true, milestoneId: true, inputs: true, outputs: true,
+          prerequisites: { select: { dependsOnTaskId: true, outputPort: true, inputPort: true } },
+        },
+      });
+      const graphStages = validateSourceTaskGraph(graphTasks, graphTasks.flatMap(task =>
+        task.prerequisites.map(edge => ({
+          sourceTaskId: edge.dependsOnTaskId,
+          sourcePort: edge.outputPort,
+          targetTaskId: task.id,
+          targetPort: edge.inputPort,
+        })),
+      ));
+      const startsById = new Map(graphTasks.filter(task => task.isStart).map(start => [start.id, start]));
+      if (graphTasks.some(task => task.milestoneId !== startsById.get(graphStages.get(task.id)!)?.milestoneId)) {
+        throw new ApiError(409, 'SOURCE_STAGE_GRAPH_CHANGED', 'Plan Source nie zachowuje zgodności węzłów z etapami.');
+      }
+    }
   }
   const savedTasks = await tx.projectTask.findMany({
     where: { teamId: source.team.id },

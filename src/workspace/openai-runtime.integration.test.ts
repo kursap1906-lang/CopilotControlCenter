@@ -9,7 +9,12 @@ import { ApiError } from '../http/errors.ts';
 import { copilotCapabilities, type CopilotProvider } from '../github/copilot-provider.ts';
 import { diagnosticFingerprint, processNextAiAnalysis } from '../ai/worker.ts';
 import { analysisModel } from '../ai/openai.ts';
-import { analysisCostMicros, complexAnalysisModel, researchEmbeddingCostReserveMicros } from '../ai/openai.ts';
+import {
+  analysisCostMicros,
+  analysisRequestReservationMicros,
+  complexAnalysisModel,
+  researchEmbeddingCostReserveMicros,
+} from '../ai/openai.ts';
 import { markAiGenerationStarted, claimAiAnalysis, reserveAiAnalysis, settleAiAnalysis } from '../ai/budget.ts';
 import { roundTokenMicrosUp } from '../ai/tokens.ts';
 import { registerWorkspaceCostRoutes } from './costs.ts';
@@ -28,7 +33,7 @@ test('OpenAI leader dispatches parallel accepted tasks, persists reports, review
     displayName: `OpenAI runtime ${randomUUID()}`, tokenWallet: { create: { balanceMicros: 1_000_000_000 } },
   } });
   const account = await prisma.gitHubAccount.create({ data: { userId: user.id, githubUserId: randomUUID(), login: 'runtime', encryptedAccessToken: encryptSecret('synthetic-runtime-token', key) } });
-  const project = await prisma.project.create({ data: { userId: user.id, name: 'Runtime fixture', repository: 'fixture/runtime', mainGithubAccountId: account.id } });
+  const project = await prisma.project.create({ data: { userId: user.id, name: 'Runtime fixture', repository: 'fixture/runtime', defaultBranch: 'main', mainGithubAccountId: account.id } });
   const team = await prisma.team.create({ data: { userId: user.id, name: `Runtime ${randomUUID()}`, projectId: project.id, roadmap: [{ id: 'login', title: 'Login' }] } });
   const botData = { userId: user.id, projectId: project.id, repositoryId: '1', repository: 'fixture/runtime', defaultBranch: 'main', systemPrompt: 'Use actual tests.' };
   const leader = await prisma.bot.create({ data: {
@@ -52,8 +57,8 @@ test('OpenAI leader dispatches parallel accepted tasks, persists reports, review
   } });
   const taskKey = `t-${task.id}`;
   const stageBranch = `ccc/roadmap-${team.id}-login`;
-  const workerBranch = `ccc/worker-${team.id}-${worker.id}`;
-  const secondBranch = `ccc/worker-${team.id}-${secondWorker.id}`;
+  let workerBranch = '';
+  let secondBranch = '';
   const sha = 'a'.repeat(40);
   const refs = new Map([['main', sha]]);
   const openPulls = new Set([1, 2]);
@@ -96,6 +101,12 @@ test('OpenAI leader dispatches parallel accepted tasks, persists reports, review
     }
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer synthetic-runtime-token');
     const path = url.pathname.replace('/repos/fixture/runtime', '');
+    if (path === '') {
+      return Response.json({
+        id: 1, full_name: 'fixture/runtime', default_branch: 'main',
+        permissions: { push: true },
+      });
+    }
     if (path.startsWith('/git/ref/heads/')) {
       const branch = decodeURIComponent(path.slice('/git/ref/heads/'.length));
       return refs.has(branch) ? Response.json({ object: { sha: refs.get(branch) } }) : Response.json({}, { status: 404 });
@@ -137,7 +148,11 @@ test('OpenAI leader dispatches parallel accepted tasks, persists reports, review
     capabilities: copilotCapabilities,
     launchTask: async input => {
       launches++;
-      assert.equal(input.headBranch, launches === 1 ? workerBranch : secondBranch);
+      const headBranch = input.headBranch;
+      assert.ok(headBranch);
+      assert.match(headBranch, /^ccc\/team\/run-[0-9a-f-]{36}\/task-[^/]+\/attempt-1$/);
+      if (launches === 1) workerBranch = headBranch;
+      else secondBranch = headBranch;
       assert.equal(input.baseBranch, stageBranch);
       assert.ok(input.prompt.includes(`.ccc/reports/t-${launches === 1 ? task.id : secondTask.id}.json`));
       assert.ok(!input.prompt.includes('Jesteś liderem zespołu.'));
@@ -206,11 +221,11 @@ test('OpenAI leader dispatches parallel accepted tasks, persists reports, review
   assert.equal(generations, 3, 'Polling must not repeatedly invoke the model.');
   assert.equal(await prisma.projectTask.count({ where: { teamId: team.id } }), 2, 'Accepted plan must be consumed without duplication.');
   const messages = await prisma.botMessage.findMany({ where: { executionId: id } });
-  assert.equal(messages.length, 8);
+  assert.equal(messages.length, 11);
   assert.equal(await prisma.notification.count({ where: { userId: user.id, type: 'TEAM_MILESTONE_READY' } }), 1);
   const snapshot = await app.inject({ method: 'GET', url: `/api/workspace/teams/${team.id}/execution` });
   assert.equal(snapshot.statusCode, 200, snapshot.body);
-  assert.equal(snapshot.json().execution.messages.length, 8);
+  assert.equal(snapshot.json().execution.messages.length, 11);
   const page = await app.inject({ url: `/api/workspace/teams/${team.id}/messages?limit=3` });
   assert.equal(page.json().messages.length, 3);
   const next = await app.inject({ url: `/api/workspace/teams/${team.id}/messages?limit=3&before=${page.json().nextCursor}` });
@@ -310,7 +325,7 @@ test('account tokens replace legacy action limits without cumulative API spend o
   const cases = [
     { kind: 'TEAM_TASKS' as const, teamId: team.id, inputContext: { chatMode: true }, expected: analysisCostMicros(272000, 32768, 0, analysisModel) },
     { kind: 'PROJECT_BRIEF' as const, teamId: null, inputContext: { chatMode: false },
-      expected: analysisCostMicros(272000, 12000, 0, analysisModel, 20, 3) + researchEmbeddingCostReserveMicros },
+      expected: analysisRequestReservationMicros(272000, 12000, analysisModel, 20) + researchEmbeddingCostReserveMicros },
     { kind: 'TEAM_TASKS' as const, teamId: team.id, inputContext: { chatMode: false }, expected: analysisCostMicros(272000, 32768, 0, analysisModel) },
   ];
   for (const { expected, ...action } of cases) {
@@ -633,7 +648,9 @@ test('owner feedback survives restart, becomes specialized dependent tasks exact
   assert.equal(tasks.find(task => task.botId === workers[2]!.id)?.prerequisites.length, 2);
   assert.deepEqual(saved.items.slice(1).map(item => item.botId), workers.map(bot => bot.id));
   assert.equal(saved.items[3]!.dependsOn.length, 2);
-  assert.ok(saved.items.slice(1).every(item => item.branch === `ccc/worker-${team.id}-${item.botId}`));
+  const revisionBranches = saved.items.slice(1).map(item => item.branch);
+  assert.equal(new Set(revisionBranches).size, revisionBranches.length);
+  assert.ok(revisionBranches.every(branch => /^ccc\/team\/run-[0-9a-f-]{36}\/task-[^/]+\/attempt-1$/.test(branch)));
   assert.equal(generations, 1);
   assert.equal(await prisma.botMessage.count({ where: { executionId: run.id, eventKey: { contains: ':owner-revision-plan:' } } }), 1);
   await restarted.tick(run.id);

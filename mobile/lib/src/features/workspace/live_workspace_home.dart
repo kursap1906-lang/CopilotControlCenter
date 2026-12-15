@@ -1019,7 +1019,7 @@ class _LiveWorkspaceHomeState extends ConsumerState<LiveWorkspaceHome> {
         onExitAdminActAs: _exitAdminActAs,
         title: workspaceNavigation[_page].$1,
         banner:
-            'Boty wykonawcze korzystają z Copilot SDK i repozytorium projektu. Lider korzysta z OpenRouter API. '
+            'Boty wykonawcze korzystają z Copilot SDK przez centralny OpenRouter BYOK i repozytorium projektu. Lider korzysta z OpenRouter API. '
             'Koordynator uruchamia przydzielone zadania i kontroluje integrację. Etap oraz main wymagają Twojej akceptacji.',
         status: 'OpenRouter · Copilot SDK',
         onNavigate: (page) => setState(() {

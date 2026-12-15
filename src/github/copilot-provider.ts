@@ -57,6 +57,14 @@ export type CopilotTaskRequest = {
 };
 
 export type CopilotTask = z.infer<typeof taskSchema>;
+export type CopilotTaskRecoveryRequest = Pick<
+  CopilotTaskRequest,
+  'accessToken' | 'repository'
+> & {
+  marker?: string;
+  headBranch: string;
+  createdAfter: string;
+};
 
 export class GitHubCopilotApiError extends Error {
   readonly statusCode: number;
@@ -74,6 +82,7 @@ export interface CopilotProvider {
   readonly capabilities: typeof copilotCapabilities;
   launchTask(request: CopilotTaskRequest): Promise<CopilotTask>;
   getTask(request: Pick<CopilotTaskRequest, 'accessToken' | 'repository'> & { taskId: string }): Promise<CopilotTask>;
+  findTasksForRecovery?(request: CopilotTaskRecoveryRequest): Promise<CopilotTask[]>;
 }
 
 function repositoryPath(repository: string): string {
@@ -128,6 +137,57 @@ export class GitHubCopilotProvider implements CopilotProvider {
     );
 
     return this.readTask(response, 200);
+  }
+
+  async findTasksForRecovery(request: CopilotTaskRecoveryRequest): Promise<CopilotTask[]> {
+    const query = new URLSearchParams({
+      per_page: '100',
+      page: '1',
+      sort: 'created_at',
+      direction: 'desc',
+      since: request.createdAfter,
+    });
+    const response = await this.fetcher(
+      `https://api.github.com/agents/repos/${repositoryPath(request.repository)}/tasks?${query}`,
+      {
+        headers: this.headers(request.accessToken),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    if (response.status !== 200) {
+      throw new GitHubCopilotApiError(
+        response.status,
+        `GITHUB_AGENT_TASK_HTTP_${response.status}`,
+      );
+    }
+    const listed = z.object({ tasks: z.array(taskSchema) }).safeParse(await response.json());
+    if (!listed.success) {
+      throw new GitHubCopilotApiError(200, 'GITHUB_AGENT_TASK_RESPONSE_INVALID');
+    }
+    if (listed.data.tasks.length === 100) {
+      throw new GitHubCopilotApiError(200, 'GITHUB_AGENT_TASK_SEARCH_INCOMPLETE');
+    }
+    const candidates = listed.data.tasks.filter(task =>
+      task.artifacts?.some(
+        artifact => artifact.provider === 'github' &&
+          artifact.data.head_ref === request.headBranch,
+      ),
+    );
+    const matches: CopilotTask[] = [];
+    for (const candidate of candidates) {
+      const task = await this.getTask({
+        accessToken: request.accessToken,
+        repository: request.repository,
+        taskId: candidate.id,
+      });
+      if (task.sessions?.some(
+        session => session.head_ref === request.headBranch &&
+          (!request.marker || session.prompt?.includes(request.marker)),
+      )) {
+        matches.push(task);
+      }
+    }
+    return matches;
   }
 
   private headers(accessToken: string): HeadersInit {

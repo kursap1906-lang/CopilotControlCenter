@@ -134,6 +134,40 @@ class _AdminApi extends ApiClient {
                 'status': 'PR_OPENED',
                 'startedAt': null,
                 'finishedAt': null,
+                'testsPassed': true,
+                'testCommand': 'flutter test',
+              },
+            ],
+            'executionAttempts': [
+              {
+                'id': 'attempt1',
+                'attemptNumber': 1,
+                'status': 'COMPLETED',
+                'branch': 'ccc/source-task',
+                'baseSha': 'base-sha',
+                'resultSha': 'result-sha',
+                'reviewDecision': 'APPROVED',
+                'evidence': {
+                  'report': {
+                    'tests': [
+                      {
+                        'command': 'flutter test',
+                        'result': 'passed',
+                        'details': '3 tests passed',
+                      },
+                    ],
+                  },
+                },
+              },
+              {
+                'id': 'attempt2',
+                'attemptNumber': 2,
+                'status': 'FAILED',
+                'branch': 'ccc/source-task-retry',
+                'baseSha': 'base-sha',
+                'resultSha': null,
+                'reviewDecision': null,
+                'evidence': <String, Object>{},
               },
             ],
           },
@@ -154,12 +188,40 @@ class _AdminApi extends ApiClient {
             'cacheWriteTokens': null,
             'cacheReadCalls': 0,
             'cacheWriteCalls': 0,
+            'providerCostMicros': 123,
+            'providerCostCalls': 1,
             'billingMultiplier': null,
             'multiplierCalls': 0,
           },
         ],
         'leaderUsage': <Object>[],
         'leaderTaskUsage': <Object>[],
+        'attemptUsage': [
+          {
+            'attemptId': 'attempt1',
+            'model': 'model-test',
+            'agentId': null,
+            'calls': 1,
+            'inputTokens': 50,
+            'inputCalls': 1,
+            'outputTokens': 10,
+            'outputCalls': 1,
+            'providerCostMicros': 123,
+            'providerCostCalls': 1,
+          },
+          {
+            'attemptId': 'attempt2',
+            'model': 'unknown',
+            'agentId': null,
+            'calls': 0,
+            'inputTokens': null,
+            'inputCalls': 0,
+            'outputTokens': null,
+            'outputCalls': 0,
+            'providerCostMicros': null,
+            'providerCostCalls': 0,
+          },
+        ],
         'openRouterBalance': {'status': 'NOT_CONFIGURED'},
       };
     }
@@ -336,6 +398,29 @@ void main() {
       find.textContaining('Saldo USD OpenRouter: niedostępne'),
       findsOneWidget,
     );
+    final task = find.text('Task Source · COMPLETED');
+    await tester.ensureVisible(task);
+    await tester.tap(task);
+    await tester.pumpAndSettle();
+    final attempt = find.text('Próba Source 1 · COMPLETED');
+    await tester.ensureVisible(attempt);
+    await tester.tap(attempt);
+    await tester.pumpAndSettle();
+    expect(find.text('Test: flutter test · passed'), findsOneWidget);
+    expect(find.textContaining('koszt: \$0.000123'), findsOneWidget);
+    expect(
+      find.textContaining('testy: zaliczone (flutter test)'),
+      findsOneWidget,
+    );
+    final retry = find.text('Próba Source 2 · FAILED');
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(find.text('Użycie unknown'), findsNothing);
+    expect(
+      find.text('Brak telemetrii tej próby; nie oznacza to zerowego użycia.'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -356,7 +441,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('Tokeny Copilot SDK w czasie'), findsOneWidget);
+      expect(
+        find.text('Tokeny SDK (OpenRouter BYOK) w czasie'),
+        findsOneWidget,
+      );
       expect(find.byType(LinearProgressIndicator), findsNothing);
       expect(find.byType(CircularProgressIndicator), findsWidgets);
       expect(

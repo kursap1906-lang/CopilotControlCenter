@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -7,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/api.dart';
 import 'workspace_data.dart';
 import 'workspace_roadmap.dart';
+import 'workspace_status.dart';
 
 String _phaseLabel(String phase) => switch (phase) {
   'PLANNING' => 'Planowanie',
@@ -18,6 +20,28 @@ String _phaseLabel(String phase) => switch (phase) {
   'RELEASED' => 'Opublikowany',
   _ => phase,
 };
+
+bool _hasCurrentTaskAcceptance(Map<String, dynamic> item) {
+  final acceptance = item['ownerAcceptance'];
+  return item['ownerAcceptanceCurrent'] == true &&
+      item['integratedSha'] is String &&
+      item['taskUpdatedAt'] is String &&
+      acceptance is Map &&
+      acceptance['sha'] == item['integratedSha'] &&
+      acceptance['taskUpdatedAt'] == item['taskUpdatedAt'];
+}
+
+String _executionItemStatus(
+  Map<String, dynamic> item,
+  Map<String, dynamic>? run,
+) {
+  if (run?['isSource'] == true &&
+      run?['milestoneId'] is String &&
+      item['state'] == 'COMPLETED') {
+    return _hasCurrentTaskAcceptance(item) ? 'APPROVED' : 'WAITING_APPROVAL';
+  }
+  return item['state'] as String? ?? 'UNKNOWN';
+}
 
 class WorkspaceTeamControl extends StatefulWidget {
   const WorkspaceTeamControl({
@@ -48,6 +72,7 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
   String _leaderProvider = 'GITHUB';
   bool _providerEdited = false;
   bool _leaderLocked = false;
+  String? _startRequestKey;
   Map<String, dynamic>? _execution;
   Map<String, dynamic>? _buildDetails;
   String? _milestoneId;
@@ -133,6 +158,7 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
         final changed = jsonEncode(execution) != jsonEncode(_execution);
         setState(() {
           _execution = execution as Map<String, dynamic>?;
+          if (execution != null) _startRequestKey = null;
           if (widget.sourceMode) {
             _sourceStages = stages;
             if (!stages.any((stage) => stage.id == _milestoneId)) {
@@ -213,11 +239,17 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
       _error = null;
     });
     try {
+      final requestData = <String, dynamic>{...?data};
+      if (action == 'start') {
+        final requestKey = _startRequestKey ??= _newStartRequestKey();
+        requestData['requestKey'] = requestKey;
+      }
       await widget.api.request(
         '$_path/$action',
         method: 'POST',
-        data: data ?? {},
+        data: requestData,
       );
+      if (action == 'start') _startRequestKey = null;
       await _load();
     } on Exception catch (error) {
       if (mounted) {
@@ -229,6 +261,18 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  String _newStartRequestKey() {
+    final bytes = List<int>.generate(16, (_) => Random.secure().nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final value = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${value.substring(0, 8)}-${value.substring(8, 12)}-'
+        '${value.substring(12, 16)}-${value.substring(16, 20)}-'
+        '${value.substring(20)}';
   }
 
   Future<void> _approveMilestone() async {
@@ -484,25 +528,36 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
             : run['leaderTaskId'] == null
             ? 'leader'
             : 'release');
-    final needsId =
+    final bool hasRecoveryMarker;
+    if (key == 'leader') {
+      hasRecoveryMarker = run['leaderSubmissionMarker'] is String;
+    } else if (pending?['taskIdExternal'] != null) {
+      hasRecoveryMarker = pending?['reviewSubmissionMarker'] is String;
+    } else {
+      hasRecoveryMarker = pending?['submissionMarker'] is String;
+    }
+    final showLegacyRecoveryDialog =
         pending?['state'] != 'MERGING' &&
-        !['release', 'milestone'].contains(key);
+        !['release', 'milestone'].contains(key) &&
+        !hasRecoveryMarker;
     final controller = TextEditingController();
     String? remoteId;
-    if (needsId) {
+    if (showLegacyRecoveryDialog) {
       final dialog = DialogRoute<String>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('Powiąż istniejące zadanie GitHub'),
+          title: const Text('Sprawdź poprzednie zadanie'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                'Krok: $key. Wklej ID wykonania SDK. Panel sprawdzi repozytorium i gałąź. Nie uruchomi drugiego zadania.',
+                'Krok: $key. Panel najpierw wyszuka zadanie w repozytorium po gałęzi i czasie. Jeśli nie znajdzie dokładnie jednego wyniku, możesz wkleić ID z GitHub. Nie uruchomimy duplikatu.',
               ),
               TextField(
                 controller: controller,
-                decoration: const InputDecoration(labelText: 'GitHub task ID'),
+                decoration: const InputDecoration(
+                  labelText: 'GitHub task ID (opcjonalnie)',
+                ),
               ),
             ],
           ),
@@ -513,7 +568,7 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
             ),
             FilledButton(
               onPressed: () => Navigator.pop(context, controller.text.trim()),
-              child: const Text('Sprawdź ID'),
+              child: const Text('Sprawdź GitHub'),
             ),
           ],
         ),
@@ -523,13 +578,21 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
     }
 
     controller.dispose();
-    if (!mounted || needsId && (remoteId == null || remoteId.isEmpty)) return;
+    if (!mounted || showLegacyRecoveryDialog && remoteId == null) return;
     await _action(
       'reconcile',
       key == 'milestone'
           ? 'Sprawdź PR #${run['milestonePull']} na GitHub. Jeśli nadal jest otwarty, scal go ręcznie. Panel zweryfikuje stan przed oznaczeniem etapu jako zatwierdzonego.'
-          : 'Zweryfikować rzeczywiste zadanie lub wynik scalenia na GitHub i wznowić koordynację bez ponownego wysłania operacji?',
-      data: {'key': key, if (needsId) 'remoteTaskId': remoteId},
+          : pending?['state'] == 'MERGING'
+          ? 'Sprawdź PR #${pending?['pullNumber']} na GitHub. Panel odczyta jego stan i nie ponowi scalania.'
+          : hasRecoveryMarker
+          ? 'Przeszukaj GitHub w poszukiwaniu zadania z zapamiętanym znacznikiem i oczekiwaną gałęzią. Powiąż wyłącznie jedno dokładne dopasowanie; przy braku lub wielu wynikach pozostaw wykonanie zablokowane. Nie wysyłaj nowego zadania.'
+          : 'Przeszukaj GitHub po repozytorium, gałęzi i czasie utworzenia; powiąż tylko jedno dopasowanie. Możesz podać ID ręcznie, jeśli automatyczne wyszukiwanie nie da jednoznacznego wyniku. Nie wysyłaj nowego zadania.',
+      data: {
+        'key': key,
+        if (showLegacyRecoveryDialog && remoteId?.isNotEmpty == true)
+          'remoteTaskId': remoteId,
+      },
     );
   }
 
@@ -578,6 +641,57 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
     }
   }
 
+  Future<void> _requestTaskChanges(Map<String, dynamic> item) async {
+    final controller = TextEditingController();
+    final dialog = DialogRoute<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, updateDialog) => AlertDialog(
+          title: Text('Poprawki: ${item['title']}'),
+          content: TextField(
+            controller: controller,
+            minLines: 3,
+            maxLines: 8,
+            maxLength: 1500,
+            decoration: const InputDecoration(
+              labelText: 'Co należy poprawić? (min. 10 znaków)',
+            ),
+            onChanged: (_) => updateDialog(() {}),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Anuluj'),
+            ),
+            FilledButton(
+              onPressed: controller.text.trim().length < 10
+                  ? null
+                  : () => Navigator.pop(context, controller.text.trim()),
+              child: const Text('Przekaż poprawki'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final reason = await Navigator.of(context).push(dialog);
+    await dialog.completed;
+    controller.dispose();
+    final sha = item['integratedSha'];
+    final version = item['taskUpdatedAt'];
+    if (reason != null && mounted && sha is String && version is String) {
+      await _action(
+        'request-task-changes',
+        'Zlecić poprawki tylko dla tego zadania? Pozostałe zaakceptowane zadania zachowają swoje decyzje; ten SHA i wersja zostaną unieważnione.',
+        data: {
+          'key': item['key'],
+          'sha': sha,
+          'version': version,
+          'reason': reason,
+        },
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final run = _execution;
@@ -607,7 +721,7 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
         ),
         Text(
           (_execution?['leaderProvider'] ?? _leaderProvider) == 'OPENAI'
-              ? 'Wybierz zaakceptowany etap Road Map. Lider OpenRouter uruchamia gotowe zadania przez Copilot SDK. Równoległość wymaga różnych botów i rozłącznych zakresów plików. Wyniki SDK wymagają przeglądu, push i PR. PR są kolejno integrowane na gałęzi etapu; przejście na test i main wymaga Twojej zgody. Statusy odświeżane co 15 sekund.'
+              ? 'Wybierz zaakceptowany etap Road Map. Lider OpenRouter uruchamia gotowe zadania przez Copilot SDK z centralnym kluczem OpenRouter BYOK. Równoległość wymaga różnych botów i rozłącznych zakresów plików. Wyniki SDK wymagają przeglądu, push i PR. PR są kolejno integrowane na gałęzi etapu; przejście na test i main wymaga Twojej zgody. Statusy odświeżane co 15 sekund.'
               : 'Wybierz etap Road Map. Lider planuje i uruchamia boty po kolei na wspólnej gałęzi; każdy czyta dokumentację i handoffy poprzedników. Ty zatwierdzasz cały etap, nie pojedyncze zadania. Statusy odświeżane automatycznie co 15 sekund.',
         ),
         if (widget.sourceMode)
@@ -683,8 +797,8 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
                             : () => _action(
                                 'start',
                                 _leaderProvider == 'OPENAI'
-                                    ? 'Uruchomić zaakceptowane taski etapu? Lider OpenRouter i sesje Copilot SDK zużywają odpowiednie budżety. Osobne gałęzie wykonawców będą integrowane na gałęzi etapu po review i CI. Test i main wymagają osobnej zgody.'
-                                    : 'Uruchomić cały zespół? Lider przygotuje plan i uruchomi potrzebne boty przez Copilot SDK. Sesje mogą zużywać kredyty. Zwykłe PR będą scalane na gałąź testową po review lidera i CI. Main pozostanie bez zmian.',
+                                    ? 'Uruchomić zaakceptowane taski etapu? Lider i sesje Copilot SDK korzystają z centralnego portfela OpenRouter. Osobne gałęzie wykonawców będą integrowane na gałęzi etapu po review i CI. Test i main wymagają osobnej zgody.'
+                                    : 'Uruchomić cały zespół? Lider przygotuje plan i uruchomi potrzebne boty przez Copilot SDK z centralnym kluczem OpenRouter BYOK. Sesje mogą zużywać kredyty OpenRouter. Zwykłe PR będą scalane na gałąź testową po review lidera i CI. Main pozostanie bez zmian.',
                                 data: {
                                   if (_milestoneId != null)
                                     'milestoneId': _milestoneId,
@@ -795,6 +909,17 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
           ],
         ),
         if (_busy) const LinearProgressIndicator(),
+        if (run?['autoAdvance'] is Map &&
+            run?['autoAdvance']['status'] == 'PENDING')
+          Text(
+            'Etap ${run?['autoAdvance']['milestoneId']} zostanie uruchomiony automatycznie po weryfikacji bramek.',
+          ),
+        if (run?['autoAdvance'] is Map &&
+            run?['autoAdvance']['status'] == 'BLOCKED')
+          SelectableText(
+            'Automatyczne uruchomienie kolejnego etapu zostało zablokowane: ${run?['autoAdvance']['error'] ?? 'Odśwież stan i uruchom etap ręcznie.'}',
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
         if (run?['ownerRevision'] != null)
           Text(
             phase == 'ERROR'
@@ -816,6 +941,10 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
           SelectableText(
             _error!,
             style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        if (run?['uncertain'] == true)
+          const Text(
+            'Wysyłka mogła dotrzeć do GitHub, ale panel nie otrzymał potwierdzenia. Użyj „Start zespołu” — system automatycznie sprawdzi poprzednią wysyłkę i wznowi znalezione zadanie. Ponowi wysyłkę tylko po bezpiecznej weryfikacji braku zadania, PR i własnych commitów. Jeśli stan pozostaje niejednoznaczny, niczego nie wyśle.',
           ),
         Wrap(
           spacing: 8,
@@ -868,7 +997,7 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
                 icon: const Icon(Icons.merge),
                 label: const Text('Zatwierdź i przenieś do main'),
               ),
-            if (phase == 'ERROR')
+            if (phase == 'ERROR' && run?['uncertain'] != true)
               OutlinedButton(
                 onPressed: _busy
                     ? null
@@ -908,7 +1037,7 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
                 child: Text(
                   run?['milestonePull'] != null
                       ? 'Sprawdź scalanie etapu na GitHub'
-                      : 'Wyjaśnij zapis na GitHub',
+                      : 'Sprawdź zadanie na GitHub',
                 ),
               ),
             IconButton(
@@ -1036,8 +1165,13 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Text(
-                      '${item['title']} · ${item['state']}',
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                      '${item['title']} · ${_executionItemStatus(item, run)}',
+                      style: TextStyle(
+                        color: workspaceStatusColor(
+                          _executionItemStatus(item, run),
+                        ),
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     LinearProgressIndicator(
@@ -1059,6 +1193,10 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
                     Text(
                       'Bot: ${widget.team.members.where((member) => member.botId == item['botId']).firstOrNull?.name ?? item['botId']} · Akceptacja: ${item['approval']}',
                     ),
+                    if (_hasCurrentTaskAcceptance(item))
+                      SelectableText(
+                        'Zaakceptowane SHA ${item['integratedSha']} · wersja ${item['taskUpdatedAt']}',
+                      ),
                     if (item['taskIdExternal'] is String)
                       SelectableText('GitHub task: ${item['taskIdExternal']}'),
                     if (item['reviewReason'] is String)
@@ -1092,6 +1230,39 @@ class _WorkspaceTeamControlState extends State<WorkspaceTeamControl> {
                               ? 'Zezwól na start zadania'
                               : 'Zatwierdź przyrost na test',
                         ),
+                      ),
+                    if (run['isSource'] == true &&
+                        run['milestoneId'] is String &&
+                        run['phase'] == 'READY' &&
+                        item['state'] == 'COMPLETED' &&
+                        item['integratedSha'] is String &&
+                        item['taskUpdatedAt'] is String &&
+                        !_hasCurrentTaskAcceptance(item))
+                      OutlinedButton(
+                        onPressed: _busy
+                            ? null
+                            : () => _action(
+                                'approve-task',
+                                'Zaakceptować zadanie ${item['title']} dla SHA ${item['integratedSha']} i aktualnej wersji specyfikacji?',
+                                data: {
+                                  'key': item['key'],
+                                  'sha': item['integratedSha'],
+                                  'version': item['taskUpdatedAt'],
+                                },
+                              ),
+                        child: const Text('Zaakceptuj zadanie i SHA'),
+                      ),
+                    if (run['isSource'] == true &&
+                        run['milestoneId'] is String &&
+                        run['phase'] == 'READY' &&
+                        item['state'] == 'COMPLETED' &&
+                        item['integratedSha'] is String &&
+                        item['taskUpdatedAt'] is String)
+                      OutlinedButton(
+                        onPressed: _busy
+                            ? null
+                            : () => _requestTaskChanges(item),
+                        child: const Text('Poproś o poprawki do zadania'),
                       ),
                     ExpansionTile(
                       title: const Text('Szczegółowy prompt'),

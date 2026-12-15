@@ -38,5 +38,6 @@ export const supportedStacks = ['node', 'python', 'static', 'go'] as const;
 export type SupportedStack = (typeof supportedStacks)[number];
 
 export function branchNameForRun(runId: string): string {
-  return `ccc/run-${runId.slice(-10).toLowerCase()}`;
+  if (!/^[a-z0-9]{1,64}$/i.test(runId)) throw new Error('SDK_RUN_ID_INVALID');
+  return `ccc/run-${runId.toLowerCase()}`;
 }

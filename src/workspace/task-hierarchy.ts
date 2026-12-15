@@ -5,11 +5,11 @@ export type ProjectTaskWorkStatus = 'TODO' | 'IN_PROGRESS' | 'BLOCKED' | 'COMPLE
 export function deriveParentTaskStatus(
   subtaskStatuses: readonly ProjectTaskWorkStatus[],
 ): ProjectTaskWorkStatus {
+  if (subtaskStatuses.some(status => status === 'BLOCKED')) return 'BLOCKED';
   if (subtaskStatuses.some(status => status === 'IN_PROGRESS')) return 'IN_PROGRESS';
   if (subtaskStatuses.length > 0 && subtaskStatuses.every(status => status === 'COMPLETED')) {
     return 'COMPLETED';
   }
-  if (subtaskStatuses.some(status => status === 'BLOCKED')) return 'BLOCKED';
   return 'TODO';
 }
 

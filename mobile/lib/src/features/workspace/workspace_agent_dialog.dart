@@ -170,7 +170,7 @@ class _AgentDialogState extends State<_AgentDialog> {
               ),
               const SizedBox(height: 12),
               const Text(
-                'Bot pracuje przez Copilot SDK na repozytorium projektu w izolowanym środowisku. Nie przypisujesz konta GitHub do bota. Po zatwierdzeniu wyniku zmiany są automatycznie publikowane na osobnej gałęzi. PR i scalenie do main nie są automatyczne.',
+                'Bot pracuje przez Copilot SDK z centralnym kluczem OpenRouter (BYOK) na repozytorium projektu w izolowanym środowisku. Konto GitHub służy wyłącznie do dostępu do repozytorium; subskrypcja Copilot nie jest wymagana. Po zatwierdzeniu wyniku zmiany są automatycznie publikowane na osobnej gałęzi. PR i scalenie do main nie są automatyczne.',
               ),
               if (_runs.isNotEmpty)
                 DropdownButtonFormField<String>(

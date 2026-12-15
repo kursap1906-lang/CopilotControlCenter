@@ -2,62 +2,52 @@
 
 ## Status
 
-Blocked pending verification of OpenRouter compatibility and authoritative,
-per-call cost accounting. No runtime or production execution behavior has been
-changed.
+The central-provider path is implemented for the SDK task worker. The worker
+uses the platform `OPENROUTER_API_KEY` through the officially supported SDK
+BYOK `ProviderConfig`; linked GitHub OAuth is used only for repository access.
+Copilot quota discovery is no longer an execution prerequisite. No paid live
+request or production deployment was performed.
 
 ## Verified SDK surface
 
 The worker pins `@github/copilot-sdk` to `1.0.26`; its package metadata pins
 Copilot runtime `1.0.103`. The official
 [BYOK guide](https://github.com/microsoft/copilot-sdk/blob/v1.0.26/docs/auth/byok.md)
-documents OpenAI-compatible providers with an explicit model, `provider.type:
-"openai"`, `baseUrl`, `apiKey`, and `wireApi: "responses"`. It also documents
-`onListModels` as a way to avoid runtime model discovery. This is a supported
-direction for separating model credentials from GitHub credentials.
+documents the same singular `provider` API used here and states that custom
+providers bypass Copilot API authentication. OpenRouter documents both
+Chat Completions and tool calling. The worker pins a supported model and uses
+`wireApi: "completions"` for OpenRouter's OpenAI-compatible endpoint.
 
 The official
 [session event reference](https://github.com/microsoft/copilot-sdk/blob/v1.0.26/docs/features/streaming-events.md)
 defines `assistant.usage.cost` as a **model multiplier cost for billing**, not
-the provider's monetary charge. It exposes token counts and `apiCallId`, but
-does not establish that an OpenRouter generation lookup can reliably map that
-identifier to a confirmed charge.
+the provider's monetary charge. The worker therefore does not report it as
+USD. It persists the OpenRouter generation ID, then reads `total_cost` from
+OpenRouter's authenticated [generation metadata endpoint](https://openrouter.ai/docs/api/api-reference/generations/get-request-&-usage-metadata-for-a-generation).
+Amounts are rounded up to integer microdollars. Missing IDs, lookup errors, or
+invalid metadata fail the execution and leave the usage row visibly unpriced
+for reconciliation rather than silently recording zero.
 
-## Blocking acceptance criteria
+## Remaining verification limits
 
-1. OpenRouter's official API documentation and a live, tool-capable model
-   request could not be reached from this environment. Therefore the
-   SDK/OpenRouter Responses API and tool-call compatibility for any selected
-   model has not been verified.
-2. The SDK's documented usage event is not authoritative OpenRouter cost.
-   Recording its `cost` as provider spend would misstate billing. Without
-   confirmed cost, the platform cannot accurately account for provider spend
-   or fail closed against a monthly spend cap.
-3. No admin-managed credential/model/budget configuration is being enabled
-   until these conditions can be tested end to end. In particular, existing
-   GitHub Copilot quota discovery must not simply be removed before the
-   replacement provider and budget gates are operational.
+1. No paid live SDK/OpenRouter tool-call test was run. Provider/model
+   availability and tool support must still be confirmed in an authorized
+   staging run with an approved spend limit.
+2. Unit tests cover generation identity validation, accounting conversion,
+   missing-key readiness, and credential separation. Disposable database tests
+   and a real generation lookup remain unrun because the required integration
+   database and approved live budget are unavailable.
+3. This adds durable, provider-reported per-call cost, not an application-level
+   monthly reservation or hard budget. Keep OpenRouter's key/account spending
+   limits enabled until a separate serialized application budget is completed.
 
-## Compatible alternative to validate
-
-Keep the existing TaskRun worker, Docker sandbox, custom tool handlers,
-repository credential flow, review workflow, and Source Workspace. Replace
-only the Copilot SDK model/session loop with a small worker-owned OpenAI
-Responses API tool loop targeting OpenRouter. Use the existing isolated
-`createTaskRunTools` handlers for tool execution; never mount or pass the
-platform provider key to the sandbox. The worker can then validate the exact
-OpenRouter response shape, capture provider-reported model, tokens, and
-monetary cost, and associate each call with `userId`, `projectId`, `botId`,
-and `taskRunId`.
-
-Before switching runtimes, verify with an OpenRouter-backed integration test
-that the chosen model supports function tools through the Responses API and
-that each successful call returns (or can be authoritatively reconciled to)
-its actual cost. Then add encrypted administrator configuration, serialized
-monthly budget reservation/preflight, idempotent usage persistence, invalid
-credential and exhausted-budget tests, and a credential-separation test.
-Keep the existing worker execution and proposal-review boundaries unchanged;
-do not auto-deploy, push, or merge.
+The existing Copilot SDK session loop, Docker sandbox, custom tool handlers,
+repository credential flow, review workflow, and Source Workspace remain.
+Only the model provider and usage accounting changed. The central OpenRouter
+key is passed to the SDK session configuration on the trusted worker host; it
+is not included in the Docker environment or tool results. The task worker
+heartbeat is versioned so older instances cannot advertise readiness without
+the required provider configuration.
 
 ## Sources
 
@@ -66,3 +56,5 @@ do not auto-deploy, push, or merge.
   1.0.103).
 - [Official SDK BYOK documentation, v1.0.26](https://github.com/microsoft/copilot-sdk/blob/v1.0.26/docs/auth/byok.md).
 - [Official SDK usage-event documentation, v1.0.26](https://github.com/microsoft/copilot-sdk/blob/v1.0.26/docs/features/streaming-events.md).
+- [OpenRouter tool calling](https://openrouter.ai/docs/guides/features/tool-calling).
+- [OpenRouter generation cost metadata](https://openrouter.ai/docs/api/api-reference/generations/get-request-&-usage-metadata-for-a-generation).

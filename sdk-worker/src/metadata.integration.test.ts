@@ -9,7 +9,7 @@ import { encryptSecret } from '../../src/security/secrets.ts';
 import { processMetadataJob } from './metadata-jobs.ts';
 import { metadataJson } from './metadata.ts';
 
-test('cost policy and SDK quotas persist with strict ownership, fencing and explicit failures', async (context) => {
+test('SDK account metadata persists while per-account execution quotas are retired', async (context) => {
   const databaseUrl = process.env.WORKSPACE_TEST_DATABASE_URL;
   if (!databaseUrl) throw new Error('A disposable integration database is required.');
   const url = new URL(databaseUrl);
@@ -57,20 +57,10 @@ test('cost policy and SDK quotas persist with strict ownership, fencing and expl
   const savePolicy = (value: { monthlyExtraLimitMinor: number; updatedAt: string | null }) => app.inject({
     method: 'POST', url: '/api/workspace/costs/sdk-policy', headers: alice.headers, payload: value,
   });
-  for (const invalid of [-1, 1.5, 1_000_001]) {
-    assert.equal((await savePolicy({ monthlyExtraLimitMinor: invalid, updatedAt: null })).statusCode, 400);
-  }
-  const saved = await savePolicy({ monthlyExtraLimitMinor: 1234, updatedAt: null });
-  assert.equal(saved.statusCode, 200, saved.body);
-  const version = saved.json().policy.updatedAt;
-  assert.equal(saved.json().policy.monthlyExtraLimitMinor, 1234);
-  assert.equal((await load(bob.headers)).sdk.policy, null);
-  const stale = await savePolicy({ monthlyExtraLimitMinor: 5000, updatedAt: null });
-  assert.equal(stale.statusCode, 409);
-  assert.equal(stale.json().error.code, 'SDK_COST_POLICY_CHANGED');
-  const updated = await savePolicy({ monthlyExtraLimitMinor: 0, updatedAt: version });
-  assert.equal(updated.statusCode, 200);
-  assert.notEqual(updated.json().policy.updatedAt, version);
+  const retiredPolicy = await savePolicy({ monthlyExtraLimitMinor: 1234, updatedAt: null });
+  assert.equal(retiredPolicy.statusCode, 410, retiredPolicy.body);
+  assert.equal(retiredPolicy.json().error.code, 'AI_LIMITS_REPLACED_BY_TOKENS');
+  assert.equal((await load()).sdk.policy, null);
 
   const path = `/api/workspace/github-accounts/${account.id}/sdk-metadata`;
   assert.equal((await app.inject({ method: 'POST', url: path, headers: bob.headers })).statusCode, 404);
@@ -180,7 +170,7 @@ test('cost policy and SDK quotas persist with strict ownership, fencing and expl
   const restartedPrisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
   app = createApp({ prisma: restartedPrisma, config });
   const persisted = await load();
-  assert.equal(persisted.sdk.policy.monthlyExtraLimitMinor, 0);
+  assert.equal(persisted.sdk.policy, null);
   assert.equal(persisted.sdk.accounts[0].metadata.quota.quotaSnapshots.ai_credits.usedRequests, 123.5);
   assert.equal(persisted.sdk.accounts[0].metadata.status, 'FAILED');
   await app.close();

@@ -1,4 +1,4 @@
-export const taskRunnerVersion = 'local-runtime-v2';
+export const taskRunnerVersion = 'local-runtime-v3';
 export const heartbeatIntervalMs = 30_000;
 export const heartbeatStaleAfterMs = 90_000;
 

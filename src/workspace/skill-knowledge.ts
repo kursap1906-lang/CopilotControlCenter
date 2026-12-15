@@ -36,13 +36,26 @@ function parseTemplate(
 ): KnowledgeTemplate | null {
   const invalidTemplate = () => {
     if (invalidAsNull) return null;
-    throw new Error('BOT_KNOWLEDGE_TEMPLATE_INVALID');
+    throw new ApiError(
+      409,
+      'BOT_KNOWLEDGE_TEMPLATE_INVALID',
+      'Profil bota ma niepełny szablon umiejętności. Wybierz rolę oraz skille umysłowy i praktyczny.',
+    );
   };
   if (value === null || value === undefined) return null;
   if (typeof value !== 'object' || Array.isArray(value)) {
     return invalidTemplate();
   }
   const template = value as Record<string, unknown>;
+  const noSkillSelections = ['headSkillIds', 'handSkillIds'].every(key =>
+    !(key in template) ||
+    (Array.isArray(template[key]) && template[key].length === 0),
+  ) && ['headSkillId', 'handSkillId'].every(key =>
+    !(key in template) || template[key] === '',
+  );
+  if ((template.roleId === undefined || template.roleId === '') && noSkillSelections) {
+    return null;
+  }
   if (typeof template.roleId !== 'string') {
     return invalidTemplate();
   }
@@ -152,11 +165,21 @@ function roleGuide(roleId: string): string {
 
 export function withBotPracticeMaterial<T extends Record<string, unknown>>(value: T) {
   const template = parseTemplate(value);
-  if (!template) throw new Error('BOT_KNOWLEDGE_TEMPLATE_INVALID');
+  if (!template) {
+    throw new ApiError(
+      409,
+      'BOT_KNOWLEDGE_TEMPLATE_INVALID',
+      'Profil bota nie ma skonfigurowanego szablonu umiejętności.',
+    );
+  }
   const catalog = customBotCatalog(readCustomElements(value));
   const role = catalog.roles.find(item => item.id === template.roleId);
   if (!role || validateBotTemplate(template, catalog).length) {
-    throw new Error('BOT_KNOWLEDGE_TEMPLATE_INCOMPATIBLE');
+    throw new ApiError(
+      409,
+      'BOT_KNOWLEDGE_TEMPLATE_INCOMPATIBLE',
+      'Wybrane skille nie pasują do roli bota.',
+    );
   }
   const skills = [...template.headSkillIds, ...template.handSkillIds]
     .map(id => catalog.skills.find(item => item.id === id)!);
@@ -350,7 +373,11 @@ export async function buildBotSkillKnowledgeContext(value: unknown, contextLimit
   const catalog = customBotCatalog(customElements);
   const role = catalog.roles.find(item => item.id === template.roleId);
   if (!role || validateBotTemplate(template, catalog).length) {
-    throw new Error('BOT_KNOWLEDGE_TEMPLATE_INCOMPATIBLE');
+    throw new ApiError(
+      409,
+      'BOT_KNOWLEDGE_TEMPLATE_INCOMPATIBLE',
+      'Wybrane skille nie pasują do roli bota.',
+    );
   }
 
   const skills = [...template.headSkillIds, ...template.handSkillIds]

@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/api.dart';
 import '../../core/providers.dart';
 import '../../theme.dart';
+import 'workspace_status.dart';
 import 'workspace_search.dart';
 import 'workspace_community_page.dart';
 
@@ -2503,7 +2504,7 @@ class _CostsPageState extends ConsumerState<CostsPage> {
         const _InformationCard(
           icon: Icons.payments_outlined,
           title: 'Brak automatycznego źródła rozliczeń',
-          body: 'Ten rejestr obejmuje wpisy zaimportowane z CSV. Zużycie Copilot SDK rozlicza GitHub dla centralnej tożsamości workera; koszty OpenRouter i prognozy pracy są dostępne w Analizach AI. Nie zastępujemy brakujących rozliczeń fikcyjnymi kwotami.',
+          body: 'Ten rejestr obejmuje wpisy zaimportowane z CSV. Wykonania Copilot SDK używają centralnego klucza OpenRouter BYOK; potwierdzone koszty wywołań są w statystykach Source, a łączne saldo w OpenRouter. Nie zastępujemy brakujących rozliczeń fikcyjnymi kwotami.',
           warning: true,
         ),
         costs.when(
@@ -2859,7 +2860,9 @@ class _TaskCard extends StatelessWidget {
       title: Text('${task['number'] ?? ''}. ${task['title'] ?? 'Etap'}'),
       subtitle: Text(
         '${task['botName'] ?? 'Bot'} · ${task['repository'] ?? 'Repozytorium'} · ${_statusLabel(task['status'])}',
-        style: const TextStyle(color: AppColors.muted),
+        style: TextStyle(
+          color: workspaceStatusColor(task['status']?.toString() ?? ''),
+        ),
       ),
       trailing: const Icon(Icons.chevron_right_rounded),
       onTap: onTap,
@@ -2932,7 +2935,10 @@ class _ReviewStageCard extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               '${stage['botName']} · ${stage['repository']} · ${_statusLabel(status)}',
-              style: const TextStyle(color: AppColors.muted, fontSize: 12),
+              style: TextStyle(
+                color: workspaceStatusColor(status),
+                fontSize: 12,
+              ),
             ),
             const SizedBox(height: 12),
             if (requests.isEmpty)

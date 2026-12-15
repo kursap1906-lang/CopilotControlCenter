@@ -143,6 +143,23 @@ test('assigned bot knowledge remains a snapshot and the SDK context stays bounde
   assert.match(context, /Fragment/);
 });
 
+test('empty legacy bot templates skip optional knowledge while partial templates fail explicitly', async () => {
+  assert.equal(await buildBotSkillKnowledgeContext({}), '');
+  assert.equal(await buildBotSkillKnowledgeContext({
+    roleId: '',
+    headSkillIds: [],
+    handSkillIds: [],
+  }), '');
+  await assert.rejects(
+    () => buildBotSkillKnowledgeContext({
+      roleId: '3d-modeler',
+      headSkillIds: [],
+      handSkillIds: [],
+    }),
+    error => error instanceof ApiError && error.code === 'BOT_KNOWLEDGE_TEMPLATE_INVALID',
+  );
+});
+
 test('API benchmark counts exact input before one paid request without the former 1000-token cap', async () => {
   let generationCalls = 0;
   let inputTokens = 0;

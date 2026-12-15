@@ -169,11 +169,29 @@ test('Source stages, graph membership and comments persist transactionally', asy
       description: 'Add a focused contract test.',
       botId: null,
       executionPrompt: 'Use only the authorized repository and run the focused test.',
+      estimatedMinutes: 30,
+      acceptanceCriteria: ['Result is persisted.'],
+      fileScopes: ['src/api'],
     },
   });
   assert.equal(firstSubtaskResponse.statusCode, 201, firstSubtaskResponse.body);
   const firstSubtask = firstSubtaskResponse.json().subtask;
   assert.equal(firstSubtask.subtaskNumber, 1);
+  const editSubtask = await app.inject({
+    method: 'PATCH',
+    url: `/api/workspace/tasks/${firstSubtask.id}`,
+    payload: {
+      title: 'Validate persisted API contract',
+      description: 'Update the durable contract test.',
+      priority: 'HIGH',
+      estimatedMinutes: 45,
+      acceptanceCriteria: ['Result is persisted.', 'Dependencies remain valid.'],
+      fileScopes: ['src/api', 'src/tests'],
+      dependencyIds: [],
+    },
+  });
+  assert.equal(editSubtask.statusCode, 200, editSubtask.body);
+  assert.equal(editSubtask.json().ok, true);
   const secondSubtaskResponse = await app.inject({
     method: 'POST',
     url: `/api/workspace/tasks/${task.id}/subtasks`,
@@ -206,6 +224,16 @@ test('Source stages, graph membership and comments persist transactionally', asy
   const graphWithSubtasks = await get();
   const parentNode = graphWithSubtasks.sourceGraphTasks.find((item: { id: string }) => item.id === task.id);
   assert.equal(parentNode.subtasks.length, 2);
+  const persistedSubtask = parentNode.subtasks.find((item: { id: string }) => item.id === firstSubtask.id);
+  assert.equal(persistedSubtask.title, 'Validate persisted API contract');
+  assert.equal(persistedSubtask.estimatedMinutes, 45);
+  assert.deepEqual(persistedSubtask.acceptanceCriteria, ['Result is persisted.', 'Dependencies remain valid.']);
+  assert.deepEqual(persistedSubtask.fileScopes, ['src/api', 'src/tests']);
+  assert.deepEqual(
+    parentNode.subtasks.find((item: { id: string }) => item.id === secondSubtaskResponse.json().subtask.id)
+      .prerequisites.map((edge: { dependsOnTaskId: string }) => edge.dependsOnTaskId),
+    [firstSubtask.id],
+  );
   assert.equal(graphWithSubtasks.sourceGraphTasks.some((item: { id: string }) => item.id === firstSubtask.id), false);
   const dependencyProtected = await app.inject({
     method: 'DELETE',
@@ -289,10 +317,15 @@ test('Source stages, graph membership and comments persist transactionally', asy
       userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'second',
       botId: worker.id, title: 'Later', inputs: ['in'], outputs: ['out'],
     } });
+    const laterTask2 = await prisma.projectTask.create({ data: {
+      userId: user.id, projectId: project.id, teamId: team.id, milestoneId: 'second',
+      botId: worker.id, title: 'Later two', inputs: ['in'], outputs: ['out'],
+    } });
     await prisma.taskDependency.createMany({ data: [
       { taskId: first.id, dependsOnTaskId: start.id, outputPort: 'Start', inputPort: 'in' },
       { taskId: second.id, dependsOnTaskId: first.id, outputPort: 'out', inputPort: 'in' },
       { taskId: laterTask.id, dependsOnTaskId: laterStart.id, outputPort: 'Start', inputPort: 'in' },
+      { taskId: laterTask2.id, dependsOnTaskId: laterStart.id, outputPort: 'Start', inputPort: 'in' },
     ] });
     const sha = 'a'.repeat(40);
     const stageBranch = `ccc/roadmap-${team.id}-task-graph`;
@@ -301,7 +334,11 @@ test('Source stages, graph membership and comments persist transactionally', asy
     const pull = { number: 1, html_url: 'https://github.com/fixture/source/pull/1',
       state: 'open', draft: false, head: { ref: stageBranch, sha }, base: { ref: testBranch } };
     const fetcher: typeof fetch = async (value, init) => {
-      const path = new URL(String(value)).pathname.replace('/repos/fixture/source', '');
+      const url = new URL(String(value));
+      if (url.hostname === 'staging.copilotcontrolcenter.com' && url.pathname === '/deployment.json') {
+        return Response.json({ commit: sha, includesLocalChanges: false });
+      }
+      const path = url.pathname.replace('/repos/fixture/source', '');
       if (path.startsWith('/git/ref/heads/')) return Response.json({ object: { sha } });
       if (path === '/pulls') return Response.json([pull]);
       if (path === '/pulls/1') return Response.json(pull);
@@ -343,8 +380,9 @@ test('Source stages, graph membership and comments persist transactionally', asy
     assert.ok(data.items.some(item => item.taskId === firstSubtask.id));
     assert.ok(data.items.every(item => item.taskId !== first.id));
     assert.ok(data.items.find(item => item.taskId === firstSubtask.id)!.description.includes(firstSubtask.executionPrompt!));
-    assert.deepEqual(data.items.find(item => item.taskId === second.id)!.dependsOn, [`t-${first.id}`]);
+    assert.deepEqual(data.items.find(item => item.taskId === second.id)!.dependsOn, [`t-${firstSubtask.id}`]);
     data.phase = 'READY';
+    data.sourceStagingSha = sha;
     for (const item of data.items) item.state = 'COMPLETED';
     await prisma.teamExecution.update({ where: { id: executionId }, data: { state: 'READY', data } });
     await prisma.$transaction(tx =>
@@ -358,13 +396,160 @@ test('Source stages, graph membership and comments persist transactionally', asy
     assert.equal(premature.json().code, 'SOURCE_STAGE_NOT_READY');
     assert.equal(merges, 0);
     await prisma.projectTask.update({ where: { id: second.id }, data: { status: 'COMPLETED' } });
+    for (const item of data.items) item.integratedSha = sha;
+    await prisma.teamExecution.update({ where: { id: executionId }, data: { state: 'READY', data } });
+    const firstItem = data.items.find(item => item.taskId === firstSubtask.id)!;
+    const changedSha = await app.inject({
+      method: 'POST', url: `${path}/approve-task`,
+      payload: { key: firstItem.key, sha: 'b'.repeat(40), version: firstItem.taskUpdatedAt },
+    });
+    assert.equal(changedSha.statusCode, 409);
+    assert.equal(changedSha.json().code, 'SOURCE_TASK_SHA_CHANGED');
+    const staleVersion = await app.inject({
+      method: 'POST', url: `${path}/approve-task`,
+      payload: { key: firstItem.key, sha, version: new Date(0).toISOString() },
+    });
+    assert.equal(staleVersion.statusCode, 409);
+    assert.equal(staleVersion.json().code, 'SOURCE_TASK_VERSION_CHANGED');
+    const missingAcceptances = await app.inject({
+      method: 'POST', url: `${path}/approve-milestone`, payload: { confirmed: true, sha },
+    });
+    assert.equal(missingAcceptances.statusCode, 409);
+    assert.equal(missingAcceptances.json().code, 'SOURCE_TASK_ACCEPTANCE_REQUIRED');
+    for (const item of data.items) {
+      const taskVersion = await prisma.projectTask.findUniqueOrThrow({
+        where: { id: item.taskId }, select: { updatedAt: true },
+      });
+      item.taskUpdatedAt = taskVersion.updatedAt.toISOString();
+    }
+    await prisma.teamExecution.update({ where: { id: executionId }, data: { state: 'READY', data } });
+    for (const item of data.items) {
+      const accepted = await app.inject({
+        method: 'POST', url: `${path}/approve-task`,
+        payload: { key: item.key, sha, version: item.taskUpdatedAt },
+      });
+      assert.equal(accepted.statusCode, 200, accepted.body);
+    }
+    const acceptanceAudits = await prisma.auditEvent.findMany({
+      where: { userId: user.id, action: 'SOURCE_TASK_ACCEPTED', targetType: 'ProjectTask' },
+      select: { targetId: true },
+    });
+    assert.deepEqual(new Set(acceptanceAudits.map(event => event.targetId)), new Set(data.items.map(item => item.taskId)));
+    const executionState = await app.inject({ url: path });
+    assert.equal(executionState.statusCode, 200, executionState.body);
+    assert.ok(executionState.json().execution.items.every(
+      (item: { ownerAcceptanceCurrent: boolean }) => item.ownerAcceptanceCurrent,
+    ));
     const approved = await app.inject({
       method: 'POST', url: `${path}/approve-milestone`, payload: { confirmed: true, sha },
     });
     assert.equal(approved.statusCode, 200, approved.body);
-    assert.equal(merges, 1);
+    assert.equal(merges, 0, 'Source approval verifies the deployed staging SHA and does not merge a PR.');
     const roadmap = (await prisma.team.findUniqueOrThrow({ where: { id: team.id } })).roadmap as { id: string; status: string }[];
     assert.equal(roadmap.find(stage => stage.id === 'task-graph')?.status, 'APPROVED');
+
+    const automaticAdvance = approved.json().autoAdvance as {
+      status: string;
+      milestoneId: string;
+      executionId: string;
+    };
+    assert.equal(automaticAdvance.status, 'STARTED');
+    assert.equal(automaticAdvance.milestoneId, 'second');
+    const nextExecutionId = automaticAdvance.executionId;
+    const approvedExecution = await prisma.teamExecution.findUniqueOrThrow({ where: { id: executionId } });
+    const approvedData = executionDataSchema.parse(approvedExecution.data);
+    assert.equal(approvedData.autoAdvance?.status, 'STARTED');
+    assert.equal(approvedData.autoAdvance?.executionId, nextExecutionId);
+    const retriedStart = await app.inject({
+      method: 'POST', url: `${path}/start`,
+      payload: {
+        milestoneId: 'second',
+        leaderProvider: 'OPENAI',
+        parallelism: 4,
+        requestKey: approvedData.autoAdvance!.requestKey,
+      },
+    });
+    assert.equal(retriedStart.statusCode, 202, retriedStart.body);
+    assert.equal(retriedStart.json().executionId, nextExecutionId);
+    const nextRun = await prisma.teamExecution.findUniqueOrThrow({ where: { id: nextExecutionId } });
+    const nextData = executionDataSchema.parse(nextRun.data);
+    assert.deepEqual(new Set(nextData.items.map(item => item.taskId)), new Set([laterTask.id, laterTask2.id]));
+    nextData.phase = 'READY';
+    nextData.sourceStagingSha = sha;
+    for (const item of nextData.items) {
+      item.state = 'COMPLETED';
+      item.integratedSha = sha;
+      await prisma.projectTask.update({ where: { id: item.taskId }, data: { status: 'COMPLETED' } });
+      const currentTask = await prisma.projectTask.findUniqueOrThrow({
+        where: { id: item.taskId }, select: { updatedAt: true },
+      });
+      item.taskUpdatedAt = currentTask.updatedAt.toISOString();
+    }
+    await prisma.teamExecution.update({ where: { id: nextExecutionId }, data: { state: 'READY', data: nextData } });
+    for (const item of nextData.items) {
+      const accepted = await app.inject({
+        method: 'POST', url: `${path}/approve-task`,
+        payload: { key: item.key, sha, version: item.taskUpdatedAt },
+      });
+      assert.equal(accepted.statusCode, 200, accepted.body);
+    }
+    const correctionTarget = nextData.items.find(item => item.taskId === laterTask.id)!;
+    const staleCorrectionSha = await app.inject({
+      method: 'POST', url: `${path}/request-task-changes`,
+      payload: {
+        key: correctionTarget.key,
+        sha: 'b'.repeat(40),
+        version: correctionTarget.taskUpdatedAt,
+        reason: 'Dodaj test regresyjny dla zachowania zadania.',
+      },
+    });
+    assert.equal(staleCorrectionSha.statusCode, 409);
+    assert.equal(staleCorrectionSha.json().code, 'SOURCE_TASK_SHA_CHANGED');
+    const staleCorrectionVersion = await app.inject({
+      method: 'POST', url: `${path}/request-task-changes`,
+      payload: {
+        key: correctionTarget.key,
+        sha,
+        version: new Date(0).toISOString(),
+        reason: 'Dodaj test regresyjny dla zachowania zadania.',
+      },
+    });
+    assert.equal(staleCorrectionVersion.statusCode, 409);
+    assert.equal(staleCorrectionVersion.json().code, 'SOURCE_TASK_VERSION_CHANGED');
+    const correction = await app.inject({
+      method: 'POST', url: `${path}/request-task-changes`,
+      payload: {
+        key: correctionTarget.key,
+        sha,
+        version: correctionTarget.taskUpdatedAt,
+        reason: 'Dodaj test regresyjny dla zachowania zadania.',
+      },
+    });
+    assert.equal(correction.statusCode, 200, correction.body);
+    const correctedRun = await prisma.teamExecution.findUniqueOrThrow({ where: { id: nextExecutionId } });
+    const correctedData = executionDataSchema.parse(correctedRun.data);
+    const correctedItem = correctedData.items.find(item => item.taskId === laterTask.id)!;
+    const unaffectedItem = correctedData.items.find(item => item.taskId === laterTask2.id)!;
+    assert.equal(correctedData.phase, 'WORK');
+    assert.equal(correctedItem.state, 'PENDING');
+    assert.equal(correctedItem.revision, 1);
+    assert.equal(correctedItem.ownerAcceptance, undefined);
+    assert.equal(correctedItem.integratedSha, undefined);
+    assert.ok(unaffectedItem.ownerAcceptance);
+    assert.equal(unaffectedItem.state, 'COMPLETED');
+    const correctedTask = await prisma.projectTask.findUniqueOrThrow({
+      where: { id: laterTask.id }, select: { status: true, executionPrompt: true, updatedAt: true },
+    });
+    assert.equal(correctedTask.status, 'TODO');
+    assert.ok(correctedTask.executionPrompt?.includes('Dodaj test regresyjny'));
+    assert.equal(correctedItem.taskUpdatedAt, correctedTask.updatedAt.toISOString());
+    assert.equal(await prisma.auditEvent.count({
+      where: {
+        userId: user.id,
+        action: 'SOURCE_TASK_CHANGES_REQUESTED',
+        targetId: laterTask.id,
+      },
+    }), 1);
   });
   assert.equal(create.statusCode, 201, create.body);
   const stageId = create.json().stage.id as string;

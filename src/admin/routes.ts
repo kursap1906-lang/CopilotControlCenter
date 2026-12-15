@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Antivirus } from '../security/antivirus.ts';
 import { z } from 'zod';
-import type { PrismaClient } from '../generated/prisma/client.ts';
+import { Prisma, type PrismaClient } from '../generated/prisma/client.ts';
 import { microsPerToken, tokensFromMicros } from '../ai/tokens.ts';
 import { ApiError, isUniqueConstraintError, parseRequest } from '../http/errors.ts';
 import { getBotAvailabilityOverrides } from '../workspace/bot-availability.ts';
@@ -244,13 +244,23 @@ export function registerAdminRoutes(app: FastifyInstance, {
         skip: (page - 1) * 25, take: 25,
         select: {
           id: true, title: true, status: true, botId: true, milestoneId: true,
+          parentTaskId: true,
           runs: {
             where: runWhere, take: 5,
             select: {
               id: true, status: true, startedAt: true, finishedAt: true,
+              testsPassed: true, testCommand: true,
               bot: { select: { id: true, name: true } },
             },
             orderBy: { createdAt: 'desc' },
+          },
+          executionAttempts: {
+            take: 5, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+              id: true, executionId: true, itemKey: true, attemptNumber: true, status: true,
+              branch: true, baseSha: true, resultSha: true, externalRunId: true,
+              reviewDecision: true, reviewReason: true, evidence: true, startedAt: true, finishedAt: true,
+            },
           },
         },
       }),
@@ -262,17 +272,20 @@ export function registerAdminRoutes(app: FastifyInstance, {
         botId: string; taskId: string; accountId: string; model: string; agentId: string | null;
         inputTokens: bigint | null; outputTokens: bigint | null;
         cacheReadTokens: bigint | null; cacheWriteTokens: bigint | null;
-        billingMultiplier: number | null; calls: number;
-        inputCalls: number; outputCalls: number; cacheReadCalls: number; cacheWriteCalls: number; multiplierCalls: number;
+        providerCostMicros: bigint | null; billingMultiplier: number | null; calls: number;
+        inputCalls: number; outputCalls: number; cacheReadCalls: number; cacheWriteCalls: number;
+        providerCostCalls: number; multiplierCalls: number;
       }[]>`
         SELECT r."botId", r."taskId", u."accountId", u."model", u."agentId",
           SUM(u."inputTokens") AS "inputTokens", SUM(u."outputTokens") AS "outputTokens",
           SUM(u."cacheReadTokens") AS "cacheReadTokens", SUM(u."cacheWriteTokens") AS "cacheWriteTokens",
+          SUM(u."providerCostMicros") AS "providerCostMicros",
           SUM(u."billingMultiplier") AS "billingMultiplier", COUNT(*)::integer AS "calls",
           COUNT(u."inputTokens")::integer AS "inputCalls",
           COUNT(u."outputTokens")::integer AS "outputCalls",
           COUNT(u."cacheReadTokens")::integer AS "cacheReadCalls",
           COUNT(u."cacheWriteTokens")::integer AS "cacheWriteCalls",
+          COUNT(u."providerCostMicros")::integer AS "providerCostCalls",
           COUNT(u."billingMultiplier")::integer AS "multiplierCalls"
         FROM "TaskRunUsage" u
         JOIN "TaskRun" r ON r."id" = u."runId"
@@ -349,14 +362,16 @@ export function registerAdminRoutes(app: FastifyInstance, {
       prisma.$queryRaw<{
         date: string; calls: number; inputTokens: bigint | null; outputTokens: bigint | null;
         cacheReadTokens: bigint | null; cacheWriteTokens: bigint | null;
-        inputCalls: number; outputCalls: number; cacheReadCalls: number; cacheWriteCalls: number;
+        providerCostMicros: bigint | null; inputCalls: number; outputCalls: number;
+        cacheReadCalls: number; cacheWriteCalls: number; providerCostCalls: number;
       }[]>`
         SELECT to_char(u."occurredAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date,
           COUNT(*)::integer AS calls, SUM(u."inputTokens") AS "inputTokens",
           SUM(u."outputTokens") AS "outputTokens", SUM(u."cacheReadTokens") AS "cacheReadTokens",
-          SUM(u."cacheWriteTokens") AS "cacheWriteTokens",
+          SUM(u."cacheWriteTokens") AS "cacheWriteTokens", SUM(u."providerCostMicros") AS "providerCostMicros",
           COUNT(u."inputTokens")::integer AS "inputCalls", COUNT(u."outputTokens")::integer AS "outputCalls",
-          COUNT(u."cacheReadTokens")::integer AS "cacheReadCalls", COUNT(u."cacheWriteTokens")::integer AS "cacheWriteCalls"
+          COUNT(u."cacheReadTokens")::integer AS "cacheReadCalls", COUNT(u."cacheWriteTokens")::integer AS "cacheWriteCalls",
+          COUNT(u."providerCostMicros")::integer AS "providerCostCalls"
         FROM "TaskRunUsage" u JOIN "TaskRun" r ON r.id = u."runId"
         JOIN "ProjectTask" t ON t.id = r."taskId"
         WHERE r."userId" = ${userId} AND t."userId" = ${userId} AND t."projectId" = ${projectId} AND NOT t."isStart"
@@ -406,9 +421,47 @@ export function registerAdminRoutes(app: FastifyInstance, {
     const runUsage = await prisma.taskRunUsage.groupBy({
       by: ['runId', 'model', 'agentId', 'accountId'],
       where: { runId: { in: runs.map(run => run.id) }, ...(since ? { occurredAt: { gte: since } } : {}) },
-      _sum: { inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, billingMultiplier: true },
-      _count: { _all: true, inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true, billingMultiplier: true },
+      _sum: {
+        inputTokens: true, outputTokens: true, cacheReadTokens: true, cacheWriteTokens: true,
+        providerCostMicros: true, billingMultiplier: true,
+      },
+      _count: {
+        _all: true, inputTokens: true, outputTokens: true, cacheReadTokens: true,
+        cacheWriteTokens: true, providerCostMicros: true, billingMultiplier: true,
+      },
     });
+    const attemptIds = tasks.flatMap(task => task.executionAttempts.map(attempt => attempt.id));
+    const attemptUsage = attemptIds.length ? await prisma.$queryRaw<{
+      attemptId: string; executionId: string; taskId: string; itemKey: string;
+      attemptNumber: number; runId: string | null; botId: string | null;
+      accountId: string | null; model: string | null; agentId: string | null;
+      inputTokens: bigint | null; outputTokens: bigint | null;
+      cacheReadTokens: bigint | null; cacheWriteTokens: bigint | null;
+      providerCostMicros: bigint | null; calls: number; providerCostCalls: number;
+    }[]>`
+      SELECT a."id" AS "attemptId", a."executionId", a."taskId", a."itemKey",
+        a."attemptNumber", r."id" AS "runId", COALESCE(r."botId", p."botId") AS "botId",
+        u."accountId", u."model", u."agentId",
+        SUM(u."inputTokens") AS "inputTokens", SUM(u."outputTokens") AS "outputTokens",
+        SUM(u."cacheReadTokens") AS "cacheReadTokens", SUM(u."cacheWriteTokens") AS "cacheWriteTokens",
+        SUM(u."providerCostMicros") AS "providerCostMicros",
+        COUNT(u."eventId")::integer AS "calls",
+        COUNT(u."providerCostMicros")::integer AS "providerCostCalls"
+      FROM "TeamExecutionAttempt" a
+      JOIN "TeamExecution" e ON e."id" = a."executionId"
+      JOIN "Team" team ON team."id" = e."teamId"
+      JOIN "ProjectTask" p ON p."id" = a."taskId"
+      LEFT JOIN "TaskRun" r ON r."id" = a."externalRunId"
+        AND r."taskId" = a."taskId" AND r."userId" = ${userId}
+      LEFT JOIN "TaskRunUsage" u ON u."runId" = r."id"
+        AND (${since}::timestamptz IS NULL OR u."occurredAt" >= ${since}::timestamptz)
+      WHERE team."userId" = ${userId} AND team."projectId" = ${projectId}
+        AND p."userId" = ${userId} AND p."projectId" = ${projectId} AND NOT p."isStart"
+        AND a."id" IN (${Prisma.join(attemptIds)}) AND r."id" IS NOT NULL
+      GROUP BY a."id", a."executionId", a."taskId", a."itemKey", a."attemptNumber",
+        r."id", r."botId", p."botId", u."accountId", u."model", u."agentId"
+      ORDER BY a."createdAt", a."attemptNumber"
+    ` : [];
     const callContext = z.object({ executionId: z.string().optional(), taskKey: z.string().optional() });
     const contexts = leaderCalls.map(call => callContext.safeParse(call.inputContext));
     const executions = await prisma.teamExecution.findMany({
@@ -442,9 +495,11 @@ export function registerAdminRoutes(app: FastifyInstance, {
       taskCounts: taskCounts.map(row => ({ botId: row.botId, status: row.status, count: row._count })),
       runsPage, totalRuns, runs, runUsage: runUsage.map(row => ({
         runId: row.runId, model: row.model, agentId: row.agentId, accountId: row.accountId,
-        ...row._sum, calls: row._count._all, inputCalls: row._count.inputTokens,
+        ...row._sum, providerCostMicros: numberOrNull(row._sum.providerCostMicros),
+        calls: row._count._all, inputCalls: row._count.inputTokens,
         outputCalls: row._count.outputTokens, cacheReadCalls: row._count.cacheReadTokens,
-        cacheWriteCalls: row._count.cacheWriteTokens, multiplierCalls: row._count.billingMultiplier,
+        cacheWriteCalls: row._count.cacheWriteTokens, providerCostCalls: row._count.providerCostMicros,
+        multiplierCalls: row._count.billingMultiplier,
       })),
       leaderPage, leaderCalls: leaderCalls.map((call, index) => {
         const { inputContext, ...entry } = call;
@@ -466,6 +521,7 @@ export function registerAdminRoutes(app: FastifyInstance, {
       sdkDaily: sdkDaily.map(row => ({ ...row,
         inputTokens: numberOrNull(row.inputTokens), outputTokens: numberOrNull(row.outputTokens),
         cacheReadTokens: numberOrNull(row.cacheReadTokens), cacheWriteTokens: numberOrNull(row.cacheWriteTokens),
+        providerCostMicros: numberOrNull(row.providerCostMicros),
       })),
       leaderDaily: leaderDaily.map(row => ({ ...row,
         inputTokens: numberOrNull(row.inputTokens), outputTokens: numberOrNull(row.outputTokens),
@@ -477,6 +533,12 @@ export function registerAdminRoutes(app: FastifyInstance, {
         tasks: taskCounts.filter(item => item.botId === bot.id)
           .map(item => ({ status: item.status, count: item._count })),
       })),
+      attemptUsage: attemptUsage.map(row => ({
+        ...row,
+        inputTokens: numberOrNull(row.inputTokens), outputTokens: numberOrNull(row.outputTokens),
+        cacheReadTokens: numberOrNull(row.cacheReadTokens), cacheWriteTokens: numberOrNull(row.cacheWriteTokens),
+        providerCostMicros: numberOrNull(row.providerCostMicros),
+      })),
       tasks,
       github: source.githubAccount,
       githubAccounts: accounts.map(account => ({ ...account, selected: account.id === source.githubAccountId })),
@@ -484,6 +546,7 @@ export function registerAdminRoutes(app: FastifyInstance, {
         ...row,
         inputTokens: numberOrNull(row.inputTokens), outputTokens: numberOrNull(row.outputTokens),
         cacheReadTokens: numberOrNull(row.cacheReadTokens), cacheWriteTokens: numberOrNull(row.cacheWriteTokens),
+        providerCostMicros: numberOrNull(row.providerCostMicros),
       })),
       leaderUsage: leaderUsage.map(row => ({
         ...row,

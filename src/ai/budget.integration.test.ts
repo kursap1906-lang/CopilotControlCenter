@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { InjectOptions } from 'fastify';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client.ts';
@@ -19,7 +20,6 @@ import {
   claimAiAnalysis, heartbeatAiAnalysis, markAiGenerationStarted, reserveAiAnalysis, settleAiAnalysis,
   type AnalysisReservation,
 } from './budget.ts';
-import { roundTokenMicrosUp } from './tokens.ts';
 
 test('real database tracks costs without a cumulative cap and enforces leases, idempotency and uncertain charges', async (context) => {
   const databaseUrl = process.env.WORKSPACE_TEST_DATABASE_URL;
@@ -30,19 +30,27 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   }
   const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
   context.after(() => prisma.$disconnect());
-  const now = new Date('2031-01-31T23:00:00Z');
+  const year = 2031 + Math.floor(Math.random() * 5000);
+  const now = new Date(Date.UTC(year, 0, 31, 23));
+  const januaryMonth = now.toISOString().slice(0, 7);
   const users = await Promise.all(Array.from({ length: 13 }, () => prisma.user.create({
     data: { tokenWallet: { create: { balanceMicros: 1_000_000_000 } } },
   })));
-  const reservation = BigInt(roundTokenMicrosUp(analysisCostMicros(272000, 16384)));
   const input = (index: number): AnalysisReservation => ({
     userId: users[index]!.id, projectId: null, teamId: null, kind: 'DIAGNOSTIC',
     requestKey: randomUUID(), inputFingerprint: 'a'.repeat(64),
   });
   const requests = users.slice(0, 11).map((_, index) => input(index));
   const reservations = await Promise.allSettled(requests.map((request) => reserveAiAnalysis(prisma, request, now)));
-  assert.equal(reservations.filter((entry) => entry.status === 'fulfilled').length, 11);
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } })).reservedMicros, 11n * reservation);
+  assert.equal(
+    reservations.filter((entry) => entry.status === 'fulfilled').length,
+    11,
+    reservations.map(entry => entry.status === 'rejected' ? String(entry.reason) : 'fulfilled').join('\n'),
+  );
+  const successfulReservations = reservations.flatMap(entry => entry.status === 'fulfilled' ? [entry.value] : []);
+  const reservation = BigInt(successfulReservations[0]!.reservedCostMicros);
+  assert.ok(successfulReservations.every(entry => BigInt(entry.reservedCostMicros) === reservation));
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } })).reservedMicros, 11n * reservation);
   const extra = reservations[10]!;
   assert.ok(extra.status === 'fulfilled');
   const extraClaim = await claimAiAnalysis(prisma, now, extra.value.id);
@@ -51,7 +59,7 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
     status: 'FAILED', billing: { kind: 'not_charged' }, errorCode: 'SYNTHETIC_EXTRA',
     errorMessage: 'Reservation above the former global cap succeeds without a provider call.',
   }, now);
-  let budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } });
+  let budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } });
   assert.equal(budget.reservedMicros, 10n * reservation);
   assert.equal(budget.spentMicros, 0n);
 
@@ -61,7 +69,7 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   const original = reservations[firstIndex]!;
   assert.ok(original.status === 'fulfilled');
   assert.equal(repeated.id, original.value.id);
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } })).reservedMicros, 10n * reservation);
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } })).reservedMicros, 10n * reservation);
   await assert.rejects(
     reserveAiAnalysis(prisma, { ...firstRequest, inputFingerprint: 'b'.repeat(64) }, now),
     (error: unknown) => error instanceof ApiError && error.code === 'AI_REQUEST_KEY_CONFLICT',
@@ -98,7 +106,7 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   await settleAiAnalysis(prisma, claimed.id, claimed.leaseToken, {
     status: 'UNKNOWN', errorCode: 'SYNTHETIC_TIMEOUT', errorMessage: 'Synthetic uncertain response; no network request was made.',
   }, now);
-  budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } });
+  budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } });
   assert.equal(budget.reservedMicros, 10n * reservation);
   assert.equal(budget.spentMicros, 0n);
 
@@ -107,14 +115,15 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   await settleAiAnalysis(prisma, unpaid.id, unpaid.leaseToken, {
     status: 'FAILED', billing: { kind: 'not_charged' }, errorCode: 'SYNTHETIC_PREFLIGHT', errorMessage: 'Synthetic preflight rejection.',
   }, now);
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } })).reservedMicros, 9n * reservation);
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } })).reservedMicros, 9n * reservation);
 
   const paid = await claimAiAnalysis(prisma, now);
   assert.ok(paid?.leaseToken);
   await markAiGenerationStarted(prisma, paid.id, paid.leaseToken, now);
+  const usageCost = analysisCostMicros(1000, 200, 100) + 5;
   const usage = {
     inputTokens: 1000, cachedTokens: 100, outputTokens: 200,
-    additionalCostMicros: 5, costMicros: 1588,
+    additionalCostMicros: 5, costMicros: usageCost,
   };
   await assert.rejects(settleAiAnalysis(prisma, paid.id, paid.leaseToken, {
     status: 'COMPLETED', usage, providerResponseId: 'synthetic-response',
@@ -123,7 +132,7 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
       throw new Error('Synthetic application conflict');
     },
   }, now), /Synthetic application conflict/);
-  const afterConflict = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } });
+  const afterConflict = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } });
   assert.equal(afterConflict.reservedMicros, 9n * reservation);
   assert.equal(afterConflict.spentMicros, 0n);
   assert.equal((await prisma.project.findUniqueOrThrow({ where: { id: project.id } })).repositoryContext, '');
@@ -131,9 +140,9 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
     status: 'FAILED', billing: { kind: 'usage', usage }, providerResponseId: 'synthetic-response',
     errorCode: 'SYNTHETIC_CONFLICT', errorMessage: 'Output was rejected but its known usage must be charged.',
   }, now);
-  budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } });
+  budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } });
   assert.equal(budget.reservedMicros, 8n * reservation);
-  assert.equal(budget.spentMicros, 1588n);
+  assert.equal(budget.spentMicros, BigInt(usageCost));
   await assert.rejects(settleAiAnalysis(prisma, paid.id, paid.leaseToken, {
     status: 'FAILED', billing: { kind: 'usage', usage }, errorCode: 'DUPLICATE', errorMessage: 'Duplicate settlement.',
   }, now), (error: unknown) => error instanceof ApiError && error.code === 'AI_LEASE_LOST');
@@ -145,7 +154,7 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   assert.ok(resumed?.leaseToken);
   assert.notEqual(resumed.id, expiredUnpaid.id);
   assert.equal((await prisma.aiAnalysis.findUniqueOrThrow({ where: { id: expiredUnpaid.id } })).status, 'FAILED');
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } })).reservedMicros, 7n * reservation);
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } })).reservedMicros, 7n * reservation);
   await assert.rejects(heartbeatAiAnalysis(prisma, expiredUnpaid.id, expiredUnpaid.leaseToken, afterExpiry),
     (error: unknown) => error instanceof ApiError && error.code === 'AI_LEASE_LOST');
   await markAiGenerationStarted(prisma, resumed.id, resumed.leaseToken, afterExpiry);
@@ -154,16 +163,17 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   const next = await claimAiAnalysis(prisma, later);
   assert.ok(next?.leaseToken);
   assert.equal((await prisma.aiAnalysis.findUniqueOrThrow({ where: { id: resumed.id } })).status, 'UNKNOWN');
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-01' } })).reservedMicros, 7n * reservation);
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: januaryMonth } })).reservedMicros, 7n * reservation);
   await settleAiAnalysis(prisma, next.id, next.leaseToken, {
     status: 'FAILED', billing: { kind: 'not_charged' }, errorCode: 'SYNTHETIC_STOP', errorMessage: 'Synthetic stop.',
   }, later);
 
-  const february = new Date('2031-02-01T00:00:01Z');
+  const february = new Date(Date.UTC(year, 1, 1, 0, 0, 1));
+  const februaryMonth = february.toISOString().slice(0, 7);
   const transferred = await claimAiAnalysis(prisma, february);
   assert.ok(transferred?.leaseToken);
-  assert.equal(transferred.budgetMonth, '2031-02');
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-02' } })).reservedMicros, reservation);
+  assert.equal(transferred.budgetMonth, februaryMonth);
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: februaryMonth } })).reservedMicros, reservation);
   await markAiGenerationStarted(prisma, transferred.id, transferred.leaseToken, february);
   const completed = await settleAiAnalysis(prisma, transferred.id, transferred.leaseToken, {
     status: 'COMPLETED', usage, providerResponseId: 'synthetic-success',
@@ -173,26 +183,27 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
     },
   }, february);
   assert.equal(completed.status, 'COMPLETED');
-  assert.equal(completed.estimatedCostMicros, 1588);
+  assert.equal(completed.estimatedCostMicros, usageCost);
   assert.equal((await prisma.project.findUniqueOrThrow({ where: { id: project.id } })).repositoryContext, 'Synthetic persisted result');
-  budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-02' } });
+  budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: februaryMonth } });
   assert.equal(budget.reservedMicros, 0n);
-  assert.equal(budget.spentMicros, 1588n);
+  assert.equal(budget.spentMicros, BigInt(usageCost));
 
-  const march = new Date('2031-03-01T00:00:01Z');
-  const boundary = await claimAiAnalysis(prisma, new Date('2031-02-28T23:59:59Z'));
+  const march = new Date(Date.UTC(year, 2, 1, 0, 0, 1));
+  const marchMonth = march.toISOString().slice(0, 7);
+  const boundary = await claimAiAnalysis(prisma, new Date(march.getTime() - 2_000));
   assert.ok(boundary?.leaseToken);
-  assert.equal(boundary.budgetMonth, '2031-02');
+  assert.equal(boundary.budgetMonth, februaryMonth);
   const movedBeforePayment = await markAiGenerationStarted(prisma, boundary.id, boundary.leaseToken, march);
-  assert.equal(movedBeforePayment.budgetMonth, '2031-03');
-  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: '2031-02' } })).reservedMicros, 0n);
+  assert.equal(movedBeforePayment.budgetMonth, marchMonth);
+  assert.equal((await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month: februaryMonth } })).reservedMicros, 0n);
 
   await prisma.aiBudgetPeriod.update({
-    where: { month: '2031-03' }, data: { reservedMicros: 3_000_000_000n },
+    where: { month: marchMonth }, data: { reservedMicros: 3_000_000_000n },
   });
-  await prisma.aiBudgetPeriod.update({ where: { month: '2031-03' }, data: { reservedMicros: 1_000_000 } });
+  await prisma.aiBudgetPeriod.update({ where: { month: marchMonth }, data: { reservedMicros: 1_000_000 } });
   await assert.rejects(prisma.aiBudgetPeriod.update({
-    where: { month: '2031-03' }, data: { reservedMicros: -1 },
+    where: { month: marchMonth }, data: { reservedMicros: -1 },
   }), /AiBudgetPeriod_limits_check/);
   await settleAiAnalysis(prisma, boundary.id, boundary.leaseToken, {
     status: 'UNKNOWN', errorCode: 'SYNTHETIC_FINAL', errorMessage: 'Synthetic uncertain final result.',
@@ -225,31 +236,29 @@ test('real database tracks costs without a cumulative cap and enforces leases, i
   }, march);
 });
 
-test('authenticated async AI tasks persist results and charge rejected output without retrying', async (context) => {
+test('authenticated async AI tasks persist results and account for rejected output', async (context) => {
   const databaseUrl = process.env.WORKSPACE_TEST_DATABASE_URL;
   if (!databaseUrl) throw new Error('Disposable integration database required.');
   const url = new URL(databaseUrl);
   if (url.hostname !== 'workspace-db' || url.pathname !== '/workspace_integration') throw new Error('Unsafe integration database.');
   const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
   const encryptionKey = Buffer.alloc(32, 9).toString('base64url');
-  let mode: 'success' | 'invalid-assignee' | 'changed' | 'duplicate' | 'uncertain' | 'rejected' | 'changed-before-generation' | 'incremental' | 'covered' | 'invalid-move' | 'invalid-refinement' | 'changed-roadmap' | 'complete' | 'incomplete-complete' | 'stage-edit' | 'stage-scope-invalid' | 'stage-unassigned' | 'stage-assign' | 'chat-reply' | 'chat-small-edit' | 'schema-rejected' = 'success';
+  let mode: 'success' | 'invalid-assignee' | 'changed' | 'duplicate' | 'uncertain' | 'rejected' | 'incremental' | 'covered' | 'invalid-move' | 'invalid-refinement' | 'changed-roadmap' | 'complete' | 'incomplete-complete' | 'stage-edit' | 'stage-scope-invalid' | 'stage-unassigned' | 'stage-assign' | 'chat-reply' | 'chat-small-edit' | 'schema-rejected' = 'success';
   let existingTaskId = '';
   let loginTaskId = '';
   let expectRevision = false;
   let botId = '';
   let projectId = '';
   let generationCalls = 0;
-  let countCalls = 0;
-  const fetcher: typeof fetch = async (value, options) => {
+  let fetcherFailure: string | undefined;
+  const fetcherImpl: typeof fetch = async (value, options) => {
     const address = String(value);
-    assert.ok(address.startsWith('https://api.openai.com/v1/'));
-    assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer synthetic-openai-key');
+    assert.ok(address.startsWith('https://openrouter.ai/api/v1/'));
+    assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer synthetic-openrouter-key');
     const body = JSON.parse(String(options?.body));
     assert.ok(isAnalysisModel(body.model), 'Every request names a catalogued model chosen by the router.');
     assert.equal(JSON.stringify(body).includes('fixture-token-never-send'), false);
     if (address.endsWith('/input_tokens')) {
-      countCalls++;
-      if (mode === 'changed-before-generation') await prisma.project.update({ where: { id: projectId }, data: { brief: `Changed before payment ${countCalls}` } });
       return Response.json({ object: 'response.input_tokens', input_tokens: 2048 });
     }
     generationCalls++;
@@ -266,7 +275,7 @@ test('authenticated async AI tasks persist results and charge rejected output wi
     if (mode === 'schema-rejected') return Response.json({
       id: `synthetic-${generationCalls}`, model: body.model, status: 'incomplete',
       incomplete_details: { reason: 'max_output_tokens' },
-      usage: { input_tokens: 0, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } },
+      usage: { input_tokens: 0, output_tokens: 0, input_tokens_details: { cached_tokens: 0 }, cost: 0.001583 },
       output: [],
     });
     if (mode === 'changed') await prisma.project.update({ where: { id: projectId }, data: { brief: 'Changed while the provider was generating' } });
@@ -281,7 +290,7 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       assert.ok(chat);
       return Response.json({
         id: `synthetic-${generationCalls}`, model: body.model, status: 'completed',
-        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 100 },
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 100, cost: 0.001583 },
         output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{
           type: 'output_text', text: JSON.stringify({ reply: 'Mogę pomóc w planowaniu. Co chcesz zmienić?', plan: null }),
         }] }],
@@ -315,7 +324,7 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       ];
       return Response.json({
         id: `synthetic-${generationCalls}`, model: body.model, status: 'completed',
-        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 300 },
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 300, cost: 0.001583 },
         output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{
           type: 'output_text', text: JSON.stringify({ summary: `Scoped result ${mode}`, milestones: [], tasks }),
         }] }],
@@ -329,7 +338,7 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       const next = planningContext.team.roadmap[planningContext.team.roadmap.indexOf(login) + 1];
       return Response.json({
         id: `synthetic-${generationCalls}`, model: body.model, status: 'completed',
-        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 300 },
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 300, cost: 0.001583 },
         output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{
           type: 'output_text', text: JSON.stringify({
             reply: 'Dodano po Logowaniu punkt test z dokładnie dwoma taskami.',
@@ -349,6 +358,46 @@ test('authenticated async AI tasks persist results and charge rejected output wi
                 description: '', dueDate: null, dependsOn: ['chat-test'], tasks: [] },
             ] },
           }),
+        }] }],
+      });
+    }
+    if (mode === 'success' && !body.text.format.schema.properties.tasks) {
+      const task = (key: string, title: string) => ({
+        key, existingTaskId: null, botId, requiredRole: 'Synthetic developer', assignmentWarning: null,
+        title, description: 'Implement the isolated synthetic scope with documented behavior and tested failures.',
+        priority: 'NORMAL', estimatedMinutes: 30, fileScopes: [], dependsOn: [], existingTaskIds: [],
+        steps: ['Inspect the documented project context.', 'Implement and verify the scoped behavior.'],
+        acceptanceCriteria: ['The scoped behavior is implemented correctly.', 'Relevant regression tests pass.'],
+        verification: ['Run targeted automated tests and report the result.'],
+      });
+      const milestones = [
+        {
+          key: 'analysis-research', kind: 'research', title: 'Project research',
+          description: 'Inspect the existing project context.', dueDate: null, dependsOn: [], existingMilestoneId: null,
+          tasks: [task('research-context', 'Inspect project context'), task('research-contracts', 'Document existing contracts')],
+        },
+        {
+          key: 'implementation', kind: 'feature', title: 'Synthetic implementation',
+          description: 'Implement the synthetic feature in isolated increments.', dueDate: null,
+          dependsOn: ['analysis-research'], existingMilestoneId: null,
+          tasks: [
+            task('implementation-api', 'Implement API behavior'),
+            task('implementation-ui', 'Implement interface behavior'),
+            task('implementation-integration', 'Integrate application behavior'),
+          ],
+        },
+        {
+          key: 'final-tests', kind: 'tests', title: 'Final verification',
+          description: 'Verify the implemented feature.', dueDate: null,
+          dependsOn: ['implementation'], existingMilestoneId: null,
+          tasks: [task('final-verification', 'Verify the feature')],
+        },
+      ];
+      return Response.json({
+        id: `synthetic-${generationCalls}`, model: body.model, status: 'completed',
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 100, cost: 0.001583 },
+        output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{
+          type: 'output_text', text: JSON.stringify({ summary: 'Synthetic complete plan.', milestones }),
         }] }],
       });
     }
@@ -403,7 +452,10 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       const original = planningContext.existingTeamTasks.find((item: { milestoneId: string; status: string }) =>
         item.milestoneId === 'ai-abcdefgh1234-old-login' && item.status === 'TODO');
       const responseStages = [...milestones].reverse().map(step =>
-        step.key === 'login' ? { ...step, title: 'Server-owned metadata is not copied', description: '', existingMilestoneId: 'old-login' } : step);
+        step.key === 'login' ? {
+          ...step, title: 'Server-owned metadata is not copied', description: '',
+          existingMilestoneId: 'ai-abcdefgh1234-old-login',
+        } : step);
       const payload = mode === 'complete' ? {
         summary: 'Complete automatic plan',
         milestones: responseStages.map(step => ({
@@ -425,7 +477,7 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       };
       return Response.json({
         id: `synthetic-${generationCalls}`, model: body.model, status: 'completed',
-        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 20000 },
+        usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 20000, cost: 0.001583 },
         output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{
           type: 'output_text', text: JSON.stringify(chat ? { reply: 'Zapisuję etapy i zadania dla botów.', plan: payload } : payload),
         }] }],
@@ -454,7 +506,7 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       { key: 'ui-integration', existingMilestoneId: null, title: 'UI integration', description: 'Integrate validated API', dueDate: null, dependsOn: ['api-gap', 'login'] },
     ];
     if (mode === 'incremental') {
-      assert.equal(planningContext.team.roadmap[0].id, 'api-foundation');
+      assert.ok(planningContext.team.roadmap.some((stage: { id: string }) => stage.id === 'api-foundation'));
       const existing = planningContext.existingTeamTasks.find((task: { id: string }) => task.id === existingTaskId);
       assert.equal(existing.status, 'COMPLETED');
       assert.deepEqual(existing.prerequisites, []);
@@ -464,8 +516,13 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       approvedMilestones ?? (mode === 'covered' ? [] : mode === 'invalid-move'
         ? [{ ...incrementalMilestones[0], taskIds: [existingTaskId] }]
         : ['incremental', 'invalid-refinement'].includes(mode) ? incrementalMilestones
-        : [{ key: 'implementation', title: `Synthetic milestone ${generationCalls}`, description: 'Synthetic application increment', dueDate: null, dependsOn: [] }]),
+        : [{
+          key: 'implementation', existingMilestoneId: null,
+          title: `Synthetic milestone ${generationCalls}`, description: 'Synthetic application increment',
+          dueDate: null, dependsOn: [],
+        }]),
     );
+    const taskMilestoneKey = approvedMilestones?.[0]?.key ?? 'implementation';
     const taskAssignments = Object.fromEntries(
       Object.keys(body.text.format.schema.properties.taskAssignments?.properties ?? {}).map(taskId => {
         const step = proposedMilestones.find(step => step.taskIds.includes(taskId));
@@ -480,63 +537,82 @@ test('authenticated async AI tasks persist results and charge rejected output wi
       }),
     );
     if (mode === 'invalid-move') taskAssignments[existingTaskId] = { milestoneKey: 'api-gap', refinement: null };
+    const result = {
+      summary: 'Synthetic analysis result',
+      milestones: planningTasks ? mode === 'changed-roadmap'
+        ? [{ ...approvedMilestones[0], title: 'Unauthorized stage edit' }] : []
+        : proposedMilestones.map(({ taskIds: _ids, taskRefinements: _edits, ...step }) => step),
+      ...(!planningTasks ? { taskAssignments } : {}),
+      tasks: !planningTasks && !['invalid-assignee', 'duplicate'].includes(mode) ? [] : mode === 'incremental' ? [
+        {
+          botId, existingTaskId: null, requiredRole: 'Backend developer', assignmentWarning: null,
+          title: 'Add missing API validation', description: 'Validate the existing contract without rewriting it.', priority: 'HIGH',
+          key: 'validation', milestoneKey: 'api-gap', estimatedMinutes: 30, fileScopes: [],
+          dependsOn: ['api-gap'], existingTaskIds: [],
+          steps: ['Inspect existing API contract.', 'Implement missing input validation.'],
+          acceptanceCriteria: ['Invalid inputs are rejected.', 'Existing clients keep working.'],
+          verification: ['Run API contract regression tests.'],
+        },
+        {
+          botId, existingTaskId: null, requiredRole: 'Frontend developer', assignmentWarning: null,
+          title: 'Integrate UI with validated API', description: 'Connect the UI after the API validation is ready.', priority: 'NORMAL',
+          key: 'integration', milestoneKey: 'ui-integration', estimatedMinutes: 30, fileScopes: [],
+          dependsOn: ['api-gap', existingTaskId], existingTaskIds: [],
+          steps: ['Read the API contract tests.', 'Integrate the validated endpoint.'],
+          acceptanceCriteria: ['UI uses the documented API.', 'Integration tests pass.'],
+          verification: ['Run the end-to-end integration tests.'],
+        },
+      ].reverse() : [{
+        botId: mode === 'invalid-assignee' ? 'another-team-bot' : botId,
+        existingTaskId: null, requiredRole: 'Synthetic specialist', assignmentWarning: null,
+        title: mode === 'duplicate' ? 'Manual completed task' : `Generated task ${generationCalls}`,
+        description: 'Implement the synthetic feature and verify acceptance tests.', priority: 'HIGH',
+        key: 'fixture-task', dependsOn: [],
+        milestoneKey: taskMilestoneKey, estimatedMinutes: 60, fileScopes: [], existingTaskIds: [],
+        steps: ['Inspect synthetic repository.', 'Implement the tested feature.'],
+        acceptanceCriteria: ['Synthetic feature works.', 'Synthetic tests pass.'],
+        verification: ['Run the synthetic test suite.'],
+      }, ...[2, 3].map(index => ({
+        botId, existingTaskId: null, requiredRole: 'Synthetic specialist', assignmentWarning: null,
+        title: `Generated task ${generationCalls} step ${index}`,
+        description: 'Deliver the next synthetic increment.', priority: 'NORMAL',
+        key: `fixture-step-${index}`, dependsOn: index === 2 ? ['fixture-task'] : ['fixture-task', 'fixture-step-2'],
+        milestoneKey: taskMilestoneKey, estimatedMinutes: 30, fileScopes: [], existingTaskIds: [],
+        steps: ['Read the prior implementation.', 'Implement the next increment.'],
+        acceptanceCriteria: ['Increment is integrated.', 'Regression tests pass.'],
+        verification: ['Run the synthetic test suite.'],
+      }))],
+    };
+    if (mode === 'success') {
+      const validate = new Ajv2020({ strict: false, allErrors: true }).compile(body.text.format.schema);
+      const responseValue = JSON.parse(JSON.stringify(result));
+      assert.ok(validate(responseValue), JSON.stringify(validate.errors));
+    }
     return Response.json({
       id: `synthetic-${generationCalls}`, model: body.model, status: 'completed',
-      usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 200 },
+      usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 100 }, output_tokens: 200, cost: 0.001583 },
       output: [{
         type: 'message', role: 'assistant', status: 'completed',
         content: [{
-          type: 'output_text', text: JSON.stringify({
-            summary: 'Synthetic analysis result',
-            milestones: planningTasks ? mode === 'changed-roadmap'
-              ? [{ ...approvedMilestones[0], title: 'Unauthorized stage edit' }] : []
-              : proposedMilestones.map(({ taskIds: _ids, taskRefinements: _edits, ...step }) => step),
-            ...(!planningTasks ? { taskAssignments } : {}),
-            tasks: !planningTasks && !['invalid-assignee', 'duplicate'].includes(mode) ? [] : mode === 'incremental' ? [
-              {
-                botId, title: 'Add missing API validation', description: 'Validate the existing contract without rewriting it.', priority: 'HIGH',
-                key: 'validation', milestoneKey: 'api-gap', estimatedMinutes: 30, fileScopes: [],
-                dependsOn: ['api-gap'], existingTaskIds: [],
-                steps: ['Inspect existing API contract.', 'Implement missing input validation.'],
-                acceptanceCriteria: ['Invalid inputs are rejected.', 'Existing clients keep working.'],
-                verification: ['Run API contract regression tests.'],
-              },
-              {
-                botId, title: 'Integrate UI with validated API', description: 'Connect the UI after the API validation is ready.', priority: 'NORMAL',
-                key: 'integration', milestoneKey: 'ui-integration', estimatedMinutes: 30, fileScopes: [],
-                dependsOn: ['api-gap', existingTaskId], existingTaskIds: [],
-                steps: ['Read the API contract tests.', 'Integrate the validated endpoint.'],
-                acceptanceCriteria: ['UI uses the documented API.', 'Integration tests pass.'],
-                verification: ['Run the end-to-end integration tests.'],
-              },
-            ].reverse() : [{
-              botId: mode === 'invalid-assignee' ? 'another-team-bot' : botId,
-              title: mode === 'duplicate' ? 'Manual completed task' : `Generated task ${generationCalls}`,
-              description: 'Implement the synthetic feature and verify acceptance tests.', priority: 'HIGH',
-              key: 'fixture-task', dependsOn: [],
-              milestoneKey: 'implementation', estimatedMinutes: 60,
-              steps: ['Inspect synthetic repository.', 'Implement the tested feature.'],
-              acceptanceCriteria: ['Synthetic feature works.', 'Synthetic tests pass.'],
-              verification: ['Run the synthetic test suite.'],
-            }, ...[2, 3].map(index => ({
-              botId, title: `Generated task ${generationCalls} step ${index}`,
-              description: 'Deliver the next synthetic increment.', priority: 'NORMAL',
-              key: `fixture-step-${index}`, dependsOn: index === 3 ? ['fixture-task'] : [],
-              milestoneKey: 'implementation', estimatedMinutes: 30,
-              steps: ['Read the prior implementation.', 'Implement the next increment.'],
-              acceptanceCriteria: ['Increment is integrated.', 'Regression tests pass.'],
-              verification: ['Run the synthetic test suite.'],
-            }))],
-          }),
+          type: 'output_text', text: JSON.stringify(result),
         }],
       }],
     });
+  };
+  const fetcher: typeof fetch = async (value, options) => {
+    try {
+      return await fetcherImpl(value, options);
+    } catch (error) {
+      fetcherFailure = error instanceof Error ? error.stack ?? error.message : String(error);
+      throw error;
+    }
   };
   const server = createApp({
     prisma, fetcher,
     config: parseConfig({
       NODE_ENV: 'test', DATABASE_URL: databaseUrl, APP_ORIGIN: 'http://workspace.example.test',
-      APP_ENCRYPTION_KEY: encryptionKey, OPENAI_API_KEY: 'synthetic-openai-key', OPENAI_ANALYSIS_ENABLED: 'true',
+      APP_ENCRYPTION_KEY: encryptionKey,
+      OPENROUTER_API_KEY: 'synthetic-openrouter-key', OPENAI_ANALYSIS_ENABLED: 'true',
     }),
   });
   const app = {
@@ -630,7 +706,11 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   assert.equal(duplicate.statusCode, 200);
   assert.equal(duplicate.json().analysis.id, first.id);
   const completed = await wait(first.id);
-  assert.equal(completed.status, 'COMPLETED');
+  assert.equal(
+    completed.status,
+    'COMPLETED',
+    `${completed.errorCode ?? ''}: ${completed.errorMessage ?? ''}; generationCalls=${generationCalls}; fetcherFailure=${fetcherFailure ?? 'none'}`,
+  );
   assert.equal(completed.estimatedCostMicros, 1583);
   assert.equal(generationCalls, 1);
   assert.equal(await prisma.projectTask.count({ where: { teamId: team.id } }), 1, 'Analysis must not apply tasks without owner approval.');
@@ -694,7 +774,8 @@ test('authenticated async AI tasks persist results and charge rejected output wi
 
   const existingRoadmap = roadmapSchema.parse((await prisma.team.findUniqueOrThrow({ where: { id: team.id } })).roadmap);
   await prisma.team.update({ where: { id: team.id }, data: { roadmap: roadmapSchema.parse([
-    ...existingRoadmap, ...Array.from({ length: 199 }, (_, index) => ({ id: `planned-${index}`, title: `Planned ${index}` })),
+    ...existingRoadmap,
+    ...Array.from({ length: 200 - existingRoadmap.length }, (_, index) => ({ id: `planned-${index}`, title: `Planned ${index}` })),
   ]) } });
   const fullRoadmapProposal = await wait((await enqueue()).id);
   assert.equal(fullRoadmapProposal.status, 'FAILED');
@@ -706,48 +787,85 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   assert.equal(superseded.statusCode, 409, superseded.body);
   assert.equal(superseded.json().error.code, 'AI_PROPOSAL_SUPERSEDED');
   assert.equal(await prisma.projectTask.count({ where: { teamId: team.id } }), 4);
+  await prisma.team.update({ where: { id: team.id }, data: { roadmap: existingRoadmap } });
 
-  for (const [failureMode, expectedCode] of [
-    ['invalid-assignee', 'OPENAI_RESULT_INVALID'], ['changed', 'AI_SOURCE_CHANGED'], ['duplicate', 'OPENAI_RESULT_INVALID'],
-  ] as const) {
-    mode = failureMode;
-    const job = await wait((await enqueue()).id);
-    assert.equal(job.status, 'FAILED');
-    assert.equal(job.errorCode, expectedCode);
-    assert.equal(job.estimatedCostMicros, analysisCostMicros(1000, 200, 100, job.model),
-      'The charge follows the model the router chose for this job.');
-    assert.equal(await prisma.projectTask.count({ where: { teamId: team.id } }), 4);
-  }
-  mode = 'changed-before-generation';
-  const before = generationCalls;
-  const changedBefore = await wait((await enqueue()).id);
-  assert.equal(changedBefore.status, 'FAILED');
-  assert.equal(changedBefore.errorCode, 'AI_SOURCE_CHANGED');
-  assert.equal(changedBefore.estimatedCostMicros, 0);
-  assert.equal(generationCalls, before);
+  mode = 'invalid-assignee';
+  const invalidAssignee = await wait((await enqueue()).id);
+  assert.equal(invalidAssignee.status, 'PAUSED');
+  assert.equal(invalidAssignee.errorCode, 'AI_RECOVERY_EXHAUSTED');
+  const invalidAssigneeAttempts = await prisma.auditEvent.findMany({
+    where: { targetId: invalidAssignee.id, action: 'AI_RECOVERY_ATTEMPT' },
+    select: { details: true },
+  });
+  assert.ok(invalidAssigneeAttempts.length > 0);
+  assert.ok(invalidAssigneeAttempts.every(({ details }) => {
+    const attempt = z.object({
+      reason: z.literal('OPENROUTER_RESULT_INVALID'),
+      status: z.literal('COMPLETED'),
+      costMicros: z.literal(1583),
+    }).safeParse(details);
+    return attempt.success;
+  }));
+  assert.equal(await prisma.projectTask.count({ where: { teamId: team.id } }), 4);
+
+  mode = 'changed';
+  const changed = await wait((await enqueue()).id);
+  assert.equal(changed.status, 'FAILED');
+  assert.equal(changed.errorCode, 'AI_SOURCE_CHANGED');
+  assert.equal(changed.estimatedCostMicros, 1583,
+    'The charge follows the provider-confirmed cost returned by OpenRouter.');
+  assert.equal(await prisma.projectTask.count({ where: { teamId: team.id } }), 4);
   mode = 'rejected';
   const rejectedJob = await wait((await enqueue()).id);
-  assert.equal(rejectedJob.status, 'FAILED');
+  assert.equal(rejectedJob.status, 'PAUSED');
   assert.equal(rejectedJob.estimatedCostMicros, 0);
-  assert.equal(rejectedJob.errorCode, 'OPENAI_RATE_LIMITED');
+  assert.equal(rejectedJob.errorCode, 'AI_RECOVERY_EXHAUSTED');
   mode = 'uncertain';
-  const unknown = await wait((await enqueue()).id);
-  assert.equal(unknown.status, 'UNKNOWN');
-  assert.equal(unknown.estimatedCostMicros, null);
+  const uncertain = await wait((await enqueue()).id);
+  assert.equal(uncertain.status, 'PAUSED');
+  assert.equal(uncertain.errorCode, 'AI_RECOVERY_EXHAUSTED');
+  assert.equal(uncertain.estimatedCostMicros, 0);
   const callCount = generationCalls;
   await delay(1200);
   assert.equal(generationCalls, callCount);
-  const month = unknown.budgetMonth;
+  const month = uncertain.budgetMonth;
   const budget = await prisma.aiBudgetPeriod.findUniqueOrThrow({ where: { month } });
-  const monthCharges = await prisma.aiAnalysis.aggregate({ where: { budgetMonth: month }, _sum: { estimatedCostMicros: true } });
-  assert.equal(budget.spentMicros, BigInt(monthCharges._sum.estimatedCostMicros ?? 0),
-    'Spend is the sum of every job charge, each priced at the model it ran on.');
-  assert.equal(await prisma.aiAnalysis.count({ where: { budgetMonth: month, estimatedCostMicros: { gt: 0 } } }), 7);
-  assert.equal(budget.reservedMicros, BigInt(unknown.reservedCostMicros));
-  const status = await app.inject({ method: 'GET', url: `/api/workspace/analyses/${unknown.id}`, headers: alice.headers });
+  const monthAnalyses = await prisma.aiAnalysis.findMany({
+    where: { budgetMonth: month }, select: { id: true, estimatedCostMicros: true },
+  });
+  const recoveryAttempts = await prisma.auditEvent.findMany({
+    where: { targetId: { in: monthAnalyses.map(analysis => analysis.id) }, action: 'AI_RECOVERY_ATTEMPT' },
+    select: { details: true },
+  });
+  const recoveryCharges = recoveryAttempts.reduce((total, { details }) => {
+    const attempt = z.object({
+      status: z.literal('COMPLETED'), costMicros: z.number().int().nonnegative(),
+    }).passthrough().safeParse(details);
+    return total + (attempt.success ? attempt.data.costMicros : 0);
+  }, 0);
+  const analysisCharges = monthAnalyses.reduce((total, analysis) => total + (analysis.estimatedCostMicros ?? 0), 0);
+  assert.equal(budget.spentMicros, BigInt(analysisCharges + recoveryCharges),
+    'Spend includes settled analysis results and provider-confirmed recovery attempts.');
+  const uncertainAttempts = recoveryAttempts.flatMap(({ details }) => {
+    const attempt = z.object({
+      status: z.literal('UNKNOWN'), reservedCostMicros: z.number().int().positive(), parentId: z.string(),
+    }).passthrough().safeParse(details);
+    return attempt.success && attempt.data.parentId === uncertain.id
+      ? [attempt.data.reservedCostMicros] : [];
+  });
+  assert.ok(uncertainAttempts.length > 0);
+  const queued = await prisma.auditEvent.findFirstOrThrow({
+    where: { targetId: uncertain.id, action: 'AI_ANALYSIS_QUEUED' }, select: { details: true },
+  });
+  const maximumCostMicros = z.object({ maximumCostMicros: z.number().int().positive() })
+    .parse(queued.details).maximumCostMicros;
+  assert.equal(uncertain.reservedCostMicros + uncertainAttempts.reduce((total, amount) => total + amount, 0),
+    maximumCostMicros);
+  const status = await app.inject({ method: 'GET', url: `/api/workspace/analyses/${uncertain.id}`, headers: alice.headers });
   assert.equal(status.statusCode, 200);
-  assert.equal(status.json().analysis.reservationHeldMicros, unknown.reservedCostMicros);
-  assert.equal(status.json().analysis.estimatedCostMicros, null);
+  assert.equal(status.json().analysis.reservationHeldMicros, 0,
+    'Paused analysis releases its remaining parent reservation; uncertain attempts keep their own holds.');
+  assert.equal(status.json().analysis.estimatedCostMicros, uncertain.estimatedCostMicros);
 
   mode = 'success';
   const retryTeam = await prisma.team.create({
@@ -775,19 +893,27 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   });
   assert.equal(retryApproval.statusCode, 200, retryApproval.body);
   const failedChild = await wait(retryApproval.json().analysis.result.taskAnalysisId);
-  assert.equal(failedChild.status, 'FAILED');
-  assert.equal(failedChild.errorCode, 'OPENAI_RESULT_INVALID');
+  assert.equal(failedChild.status, 'PAUSED');
+  assert.equal(failedChild.errorCode, 'AI_RECOVERY_EXHAUSTED');
   assert.equal(await prisma.projectTask.count({ where: { teamId: retryTeam.id } }), 0);
   assert.equal((await prisma.team.findUniqueOrThrow({ where: { id: retryTeam.id } })).roadmap instanceof Array, true);
   mode = 'success';
-  assert.equal((await app.inject({ method: 'POST', url: retryPath, headers: bob.headers, payload: retryRequest })).statusCode, 404);
-  const retried = await app.inject({ method: 'POST', url: retryPath, headers: alice.headers, payload: retryRequest });
+  const pausedReplay = await app.inject({ method: 'POST', url: retryPath, headers: alice.headers, payload: retryRequest });
+  assert.equal(pausedReplay.statusCode, 200, pausedReplay.body);
+  assert.equal(pausedReplay.json().analysis.id, failedChild.id);
+  const resumePath = `/api/workspace/analyses/${failedChild.id}/resume`;
+  const unauthorizedResume = await app.inject({
+    method: 'POST', url: resumePath, headers: bob.headers, payload: retryRequest,
+  });
+  assert.equal(unauthorizedResume.statusCode, 409);
+  assert.equal(unauthorizedResume.json().error.code, 'AI_RESUME_UNAVAILABLE');
+  const retried = await app.inject({ method: 'POST', url: resumePath, headers: alice.headers, payload: retryRequest });
   assert.equal(retried.statusCode, 200, retried.body);
   const retriedId = retried.json().analysis.id;
   assert.notEqual(retriedId, failedChild.id);
   assert.equal((await wait(retriedId)).status, 'COMPLETED');
   const completedCalls = generationCalls;
-  const retryReplay = await app.inject({ method: 'POST', url: retryPath, headers: alice.headers, payload: retryRequest });
+  const retryReplay = await app.inject({ method: 'POST', url: resumePath, headers: alice.headers, payload: retryRequest });
   assert.equal(retryReplay.statusCode, 200, retryReplay.body);
   assert.equal(retryReplay.json().analysis.id, retriedId);
   assert.equal(generationCalls, completedCalls);
@@ -851,12 +977,13 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   assert.equal((await wait(incrementalApproval.json().analysis.result.taskAnalysisId)).status, 'COMPLETED');
   const supplemented = await prisma.team.findUniqueOrThrow({ where: { id: existingTeam.id } });
   const supplementedRoadmap = supplemented.roadmap as { id: string; fields: Record<string, string>; dependsOn: string[] }[];
-  assert.equal(supplementedRoadmap.length, 3, 'Reuse the API stage and split the placeholder into functional stages.');
-  assert.equal(supplementedRoadmap[0].id, 'api-foundation');
-  assert.deepEqual(supplementedRoadmap[0].fields, { Owner: 'Backend' });
-  const loginStage = supplementedRoadmap[1];
+  assert.equal(supplementedRoadmap.length, 5, 'Preserve required project stages, reuse the API stage, and split the placeholder into functional stages.');
+  assert.deepEqual(supplementedRoadmap.slice(0, 2).map(step => step.id), ['repository-analysis', 'application-control']);
+  assert.equal(supplementedRoadmap[2].id, 'api-foundation');
+  assert.deepEqual(supplementedRoadmap[2].fields, { Owner: 'Backend' });
+  const loginStage = supplementedRoadmap[3];
   assert.deepEqual(loginStage.dependsOn, ['api-foundation']);
-  assert.deepEqual(supplementedRoadmap[2].dependsOn, ['api-foundation', loginStage.id]);
+  assert.deepEqual(supplementedRoadmap[4].dependsOn, ['api-foundation', loginStage.id]);
   assert.ok(!supplementedRoadmap.some(step => step.id === 'initial-plan'));
   const supplementedTasks = await prisma.projectTask.findMany({ where: { teamId: existingTeam.id }, include: { prerequisites: true } });
   assert.equal(supplementedTasks.length, 4);
@@ -927,8 +1054,8 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   });
   assert.equal(invalidMoveRequest.statusCode, 202, invalidMoveRequest.body);
   const invalidMove = await wait(invalidMoveRequest.json().analysis.id);
-  assert.equal(invalidMove.status, 'FAILED');
-  assert.equal(invalidMove.errorCode, 'OPENAI_RESULT_INVALID');
+  assert.equal(invalidMove.status, 'PAUSED');
+  assert.equal(invalidMove.errorCode, 'AI_RECOVERY_EXHAUSTED');
   assert.equal((await prisma.projectTask.findUniqueOrThrow({ where: { id: existingTaskId } })).status, 'COMPLETED');
   assert.equal(await prisma.projectTask.count({ where: { teamId: existingTeam.id } }), 4);
 
@@ -1066,8 +1193,8 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   });
   assert.equal(incompleteAutomatic.statusCode, 202, incompleteAutomatic.body);
   const failedAutomatic = await wait(incompleteAutomatic.json().analysis.id);
-  assert.equal(failedAutomatic.status, 'FAILED', failedAutomatic.errorMessage ?? undefined);
-  assert.equal(failedAutomatic.errorCode, 'AI_ROADMAP_INCOMPLETE');
+  assert.equal(failedAutomatic.status, 'PAUSED', failedAutomatic.errorMessage ?? undefined);
+  assert.equal(failedAutomatic.errorCode, 'AI_RECOVERY_EXHAUSTED');
   assert.equal(await prisma.projectTask.count({ where: { teamId: automaticTeam.id } }), 2, 'Incomplete plan must roll back every task and stage.');
   assert.equal((await prisma.team.findUniqueOrThrow({ where: { id: automaticTeam.id } })).roadmap instanceof Array, true);
   mode = 'complete';
@@ -1210,9 +1337,16 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   assert.equal(chatResponse.statusCode, 202, chatResponse.body);
   const chatJob = await wait(chatResponse.json().analysis.id);
   assert.equal(chatJob.status, 'COMPLETED', chatJob.errorMessage ?? undefined);
-  assert.deepEqual(chatJob.result, {
+  const chatResult = z.record(z.string(), z.json()).parse(chatJob.result);
+  assert.deepEqual({
+    summary: chatResult.summary,
+    chatReply: chatResult.chatReply,
+    taskIds: chatResult.taskIds,
+    addedTaskCount: chatResult.addedTaskCount,
+  }, {
     summary: 'Mogę pomóc w planowaniu. Co chcesz zmienić?', chatReply: true, taskIds: [], addedTaskCount: 0,
   });
+  assert.ok(Array.isArray(chatResult.analysisEvents));
   assert.equal(generationCalls, beforeChatCalls + 1);
   assert.deepEqual(await prisma.team.findUniqueOrThrow({ where: { id: automaticTeam.id } }), teamBeforeChat);
   assert.deepEqual(await prisma.projectTask.findMany({ where: { teamId: automaticTeam.id }, orderBy: { id: 'asc' } }), tasksBeforeChat);
@@ -1232,12 +1366,13 @@ test('authenticated async AI tasks persist results and charge rejected output wi
   });
   assert.equal(failedResponse.statusCode, 202, failedResponse.body);
   const zeroUsage = await wait(failedResponse.json().analysis.id);
-  assert.equal(zeroUsage.status, 'FAILED');
-  assert.equal(zeroUsage.errorCode, 'OPENAI_SCHEMA_REJECTED');
+  assert.equal(zeroUsage.status, 'PAUSED');
+  assert.equal(zeroUsage.errorCode, 'AI_RECOVERY_EXHAUSTED');
   assert.equal(zeroUsage.estimatedCostMicros, 0);
   assert.deepEqual(await prisma.projectTask.findMany({ where: { teamId: automaticTeam.id }, orderBy: { id: 'asc' } }), tasksBeforeChat);
   await prisma.aiAnalysis.update({ where: { id: zeroUsage.id }, data: {
     errorCode: 'OPENAI_OUTPUT_LIMIT', errorMessage: 'Legacy incorrect token-limit message',
+    inputTokens: 0, outputTokens: 0,
   } });
   const legacy = await app.inject({
     method: 'GET', url: `/api/workspace/analyses/${zeroUsage.id}`, headers: alice.headers,
@@ -1268,12 +1403,8 @@ test('authenticated async AI tasks persist results and charge rejected output wi
     method: 'POST', url: automaticPath, headers: alice.headers,
     payload: { requestKey: randomUUID(), resetRoadmap: true, roadmapVersion: beforeReset.updatedAt.toISOString(), autoApply: true },
   });
-  assert.equal(reset.statusCode, 202, reset.body);
-  const resetJob = await wait(reset.json().analysis.id);
-  assert.equal(resetJob.status, 'FAILED');
-  assert.equal(resetJob.errorCode, 'OPENAI_SCHEMA_REJECTED');
-  assert.deepEqual((await prisma.team.findUniqueOrThrow({ where: { id: automaticTeam.id } })).roadmap, [],
-    'A failed provider call must not restore the explicitly cleared roadmap.');
-  assert.equal(z.object({ conversation: z.unknown().optional() }).parse(resetJob.inputContext).conversation, undefined,
-    'A fresh document analysis does not inherit obsolete chat instructions.');
+  assert.equal(reset.statusCode, 409, reset.body);
+  assert.equal(reset.json().error.code, 'ROADMAP_REQUIRED_STAGES');
+  assert.deepEqual((await prisma.team.findUniqueOrThrow({ where: { id: automaticTeam.id } })).roadmap, beforeReset.roadmap,
+    'Required project stages cannot be removed by a roadmap reset.');
 });

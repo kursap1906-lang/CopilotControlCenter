@@ -99,7 +99,10 @@ export async function reserveAiAnalysis(
       ? input.projectId !== null && input.teamId === null
       : input.projectId !== null && input.teamId !== null;
   if (!validScope) throw new ApiError(400, 'INVALID_REQUEST', 'Nieprawidłowy zakres analizy.');
-  return prisma.$transaction(tx => reserveAiAnalysisInTransaction(tx, input, now));
+  return prisma.$transaction(
+    tx => reserveAiAnalysisInTransaction(tx, input, now),
+    { maxWait: 30_000, timeout: 30_000 },
+  );
 }
 
 export async function reserveAiAnalysisInTransaction(

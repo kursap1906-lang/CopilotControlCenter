@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { PrismaClient, Prisma, TaskRun, GitHubAccount } from '../../src/generated/prisma/client.ts';
+import type { PrismaClient, Prisma, TaskRun } from '../../src/generated/prisma/client.ts';
 import { z } from 'zod';
 import {
   changesBetween, leaseDurationMs, maxRunEvents, runDurationMs,
@@ -15,15 +15,8 @@ import { botRuntimeTemplate, readCustomElements } from '../../src/workspace/cust
 import { botRepositoryAccount, botRepositoryInclude } from '../../src/workspace/bot-repository.ts';
 import { transitionSdkStage } from '../../src/workspace/sdk-stage.ts';
 import { setProjectTaskWorkStatus } from '../../src/workspace/task-hierarchy.ts';
-import { verifyRepositoryAccess } from '../../src/github/repository-access.ts';
-import { ApiError } from '../../src/http/errors.ts';
-import { discoverAccountMetadata } from './metadata.ts';
-import {
-  classifyAccountQuota,
-  freshAccountQuotaState,
-  TaskRunFailure,
-  type AccountQuotaState,
-} from './task-run-account.ts';
+import { TaskRunFailure } from './task-run-account.ts';
+import { openRouterGenerationCostMicros } from './task-run-openrouter.ts';
 import {
   externalProviderIds, localToolProviderIds,
   type ExecuteServiceAdapter, type ExternalProviderId, type LocalToolProviderId,
@@ -129,8 +122,6 @@ export interface ProcessTaskRunOptions {
   prisma: PrismaClient;
   encryptionKey: string;
   fetcher?: typeof fetch;
-  discoverAccountMetadata?: typeof discoverAccountMetadata;
-  verifyRepository?: typeof verifyRepositoryAccess;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   executeServiceAdapter?: ExecuteServiceAdapter;
@@ -139,209 +130,24 @@ export interface ProcessTaskRunOptions {
   sandboxFactory?: (leaseToken: string, signal: AbortSignal) => Pick<DockerTaskSandbox, 'start' | 'request' | 'snapshot' | 'stop'>;
 }
 
-async function refreshAccountQuota(
-  prisma: PrismaClient,
-  account: GitHubAccount,
-  encryptionKey: string,
-  signal?: AbortSignal,
-  discover: typeof discoverAccountMetadata = discoverAccountMetadata,
-): Promise<AccountQuotaState> {
-  const token = decryptSecret(account.encryptedAccessToken, encryptionKey);
-  const metadata = await discover(token, signal);
-  const state = classifyAccountQuota(metadata.quota);
-  const fetchedAt = new Date();
-  await prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(10626002030::bigint)`;
-    const previous = await tx.sdkAccountMetadata.findUnique({
-      where: { githubAccountId: account.id },
-      select: { status: true },
-    });
-    if (previous?.status === 'RUNNING') return;
-    await tx.sdkAccountMetadata.upsert({
-      where: { githubAccountId: account.id },
-      create: {
-        githubAccountId: account.id,
-        status: 'READY',
-        catalog: metadata.catalog,
-        quota: metadata.quota,
-        fetchedAt,
-        requestedAt: fetchedAt,
-      },
-      update: {
-        status: 'READY',
-        catalog: metadata.catalog,
-        quota: metadata.quota,
-        fetchedAt,
-        requestedAt: fetchedAt,
-        errorCode: null,
-        errorMessage: null,
-        leaseToken: null,
-        leaseExpiresAt: null,
-      },
-    });
-    await tx.auditEvent.create({
-      data: {
-        userId: account.userId,
-        action: 'SDK_ACCOUNT_METADATA_REFRESHED',
-        targetType: 'GitHubAccount',
-        targetId: account.id,
-        details: { readOnly: true, sessionsCreated: 0, automaticFailoverCheck: true },
-      },
-    });
-  });
-  return state;
-}
-
-async function selectSourceRepositoryAccount(options: {
+async function assertSourceRepositoryAccount(options: {
   prisma: PrismaClient;
   userId: string;
   projectId: string;
-  repository: string;
-  account: GitHubAccount;
-  encryptionKey: string;
-  fetcher: typeof fetch;
-  signal: AbortSignal;
-  discover?: typeof discoverAccountMetadata;
-  verifyRepository?: typeof verifyRepositoryAccess;
-}): Promise<GitHubAccount> {
-  const { prisma, userId, projectId, repository, encryptionKey, fetcher, signal } = options;
+  accountId: string;
+}): Promise<void> {
+  const { prisma, userId, projectId, accountId } = options;
   const source = await prisma.sourceWorkspace.findUnique({
     where: { projectId },
     select: { adminUserId: true, githubAccountId: true },
   });
-  if (!source) return options.account;
-  if (source.adminUserId !== userId || source.githubAccountId !== options.account.id) {
+  if (!source) return;
+  if (source.adminUserId !== userId || source.githubAccountId !== accountId) {
     throw new TaskRunFailure(
       'SOURCE_ACCOUNT_CHANGED',
       'Konto GitHub projektu Source zmieniło się. Odśwież zadanie przed ponownym uruchomieniem.',
     );
   }
-  const accounts = await prisma.gitHubAccount.findMany({
-    where: { userId, status: 'ACTIVE' },
-    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    include: { sdkMetadata: true },
-  });
-  const current = accounts.find((account) => account.id === options.account.id);
-  if (!current) {
-    throw new TaskRunFailure(
-      'SOURCE_ACCOUNT_UNAVAILABLE',
-      'Nie można odczytać aktywnego konta GitHub projektu Source.',
-    );
-  }
-  const accountQuota = async (account: typeof current): Promise<AccountQuotaState> => {
-    const cached = freshAccountQuotaState(account.sdkMetadata);
-    if (cached !== null) return cached;
-    return refreshAccountQuota(
-      prisma,
-      account,
-      encryptionKey,
-      signal,
-      options.discover,
-    );
-  };
-  let currentQuota: AccountQuotaState;
-  try {
-    currentQuota = await accountQuota(current);
-  } catch {
-    throw new TaskRunFailure(
-      'SOURCE_ACCOUNT_QUOTA_UNAVAILABLE',
-      'Nie udało się potwierdzić limitu Copilot wybranego konta GitHub.',
-    );
-  }
-  if (currentQuota !== 'exhausted') return options.account;
-
-  let quotaAvailable = 0;
-  let quotaUnverified = 0;
-  let repositoryDenied = 0;
-  for (const candidate of accounts) {
-    if (
-      candidate.id === current.id ||
-      candidate.tokenExpiresAt && candidate.tokenExpiresAt <= new Date()
-    ) continue;
-    let quota: AccountQuotaState;
-    try {
-      quota = await accountQuota(candidate);
-    } catch {
-      quotaUnverified++;
-      continue;
-    }
-    if (quota !== 'available') continue;
-    quotaAvailable++;
-    try {
-      await (options.verifyRepository ?? verifyRepositoryAccess)({
-        prisma,
-        userId,
-        githubAccountId: candidate.id,
-        repository,
-        encryptionKey,
-        fetcher,
-      });
-    } catch (error) {
-      if (error instanceof ApiError && [401, 403, 404].includes(error.statusCode)) {
-        repositoryDenied++;
-        continue;
-      }
-      throw new TaskRunFailure(
-        'SOURCE_ACCOUNT_VALIDATION_FAILED',
-        'Nie udało się bezpiecznie zweryfikować alternatywnego konta GitHub. Spróbuj ponownie.',
-      );
-    }
-    await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${projectId} AND "userId" = ${userId} FOR UPDATE`;
-      const currentSource = await tx.sourceWorkspace.findUnique({
-        where: { projectId },
-        select: { adminUserId: true, githubAccountId: true },
-      });
-      if (
-        currentSource?.adminUserId !== userId ||
-        currentSource.githubAccountId !== current.id
-      ) {
-        throw new TaskRunFailure(
-          'SOURCE_ACCOUNT_CHANGED',
-          'Konto GitHub projektu Source zmieniło się równolegle. Odśwież widok.',
-        );
-      }
-      const projectChanged = await tx.project.updateMany({
-        where: { id: projectId, userId, mainGithubAccountId: current.id },
-        data: { mainGithubAccountId: candidate.id },
-      });
-      const sourceChanged = await tx.sourceWorkspace.updateMany({
-        where: { projectId, adminUserId: userId, githubAccountId: current.id },
-        data: { githubAccountId: candidate.id },
-      });
-      if (projectChanged.count !== 1 || sourceChanged.count !== 1) {
-        throw new TaskRunFailure(
-          'SOURCE_ACCOUNT_CHANGED',
-          'Nie udało się bezpiecznie przełączyć konta GitHub. Odśwież widok.',
-        );
-      }
-      await tx.auditEvent.create({
-        data: {
-          userId,
-          action: 'SOURCE_GITHUB_ACCOUNT_FAILOVER',
-          targetType: 'Project',
-          targetId: projectId,
-          details: {
-            fromAccountId: current.id,
-            toAccountId: candidate.id,
-            reason: 'COPILOT_QUOTA_EXHAUSTED',
-          },
-        },
-      });
-    });
-    return candidate;
-  }
-  const code = quotaAvailable && repositoryDenied
-    ? 'SOURCE_ACCOUNT_REPOSITORY_UNAVAILABLE'
-    : quotaUnverified
-      ? 'SOURCE_ACCOUNT_QUOTA_UNAVAILABLE'
-      : 'SOURCE_QUOTA_EXHAUSTED';
-  const message = code === 'SOURCE_ACCOUNT_REPOSITORY_UNAVAILABLE'
-    ? 'Pozostałe konta GitHub nie mają zapisu do repozytorium projektu Source.'
-    : code === 'SOURCE_ACCOUNT_QUOTA_UNAVAILABLE'
-      ? 'Nie udało się potwierdzić dostępnego limitu na pozostałych kontach GitHub.'
-      : 'Wyczerpano limity Copilot na wszystkich połączonych kontach GitHub.';
-  throw new TaskRunFailure(code, message);
 }
 
 export async function processTaskRun(options: ProcessTaskRunOptions): Promise<boolean> {
@@ -434,7 +240,7 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
       where: { projectId: task.projectId },
       select: { id: true },
     });
-    let account = botRepositoryAccount(bot);
+    const account = botRepositoryAccount(bot);
     const automation = bot.automation;
     if (
       task.userId !== job.userId || bot.userId !== job.userId || account.userId !== job.userId ||
@@ -446,17 +252,8 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
       (automation !== null && typeof automation === 'object' && !Array.isArray(automation) && automation.kind === 'OPENAI_TEAM_LEADER')
     ) throw new Error('Task context is no longer authorized.');
     const template = botRuntimeTemplate(bot);
-    account = await selectSourceRepositoryAccount({
-    prisma,
-    userId: job.userId,
-    projectId: task.projectId,
-    repository: job.repository,
-    account,
-    encryptionKey: options.encryptionKey,
-    fetcher: options.fetcher ?? fetch,
-    signal,
-    discover: options.discoverAccountMetadata,
-    verifyRepository: options.verifyRepository,
+    await assertSourceRepositoryAccount({
+      prisma, userId: job.userId, projectId: task.projectId, accountId: account.id,
     });
     const skillKnowledge = await buildBotSkillKnowledgeContext(template, 36 * 1024);
     const botMaterials = readCustomElements(template);
@@ -471,7 +268,7 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
     });
     if (Buffer.byteLength(prompt) > 64 * 1024) throw new Error('Task context exceeded its safety limit.');
     const repositoryToken = decryptTaskCredential(account.encryptedAccessToken, options.encryptionKey);
-    const token = repositoryToken;
+    const openRouterApiKey = (options.env ?? process.env).OPENROUTER_API_KEY?.trim() ?? '';
     const assignments = bot.integrations.flatMap(assignment => {
       if (!assignment.connection.enabled || assignment.connection.userId !== job.userId ||
           (!isExternalProvider(assignment.connection.provider) &&
@@ -490,7 +287,7 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
         configuration,
       }];
     });
-    const credentials = [token, repositoryToken, ...adapterCredentials(assignments)];
+    const credentials = [repositoryToken, openRouterApiKey, ...adapterCredentials(assignments)].filter(Boolean);
     await event('Claimed bounded SDK execution; push disabled.');
     const repository = await (options.repositoryReader ?? readTaskRepository)({
       repository: job.repository, branch: job.sourceBranch ?? job.defaultBranch, token: repositoryToken, signal,
@@ -501,7 +298,7 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
     await sandbox.start(repository.files);
     await event('Repository loaded in isolated, offline sandbox.');
     const result = await (options.sessionRunner ?? executeTaskSession)({
-      token, prompt, sandbox, signal, beforeTool: check, botMaterials,
+      openRouterApiKey, prompt, sandbox, signal, beforeTool: check, botMaterials,
       onProgress: () => event('Isolated tool operation completed.'),
       ...(source ? { onUsage: async usage => {
         await prisma.$transaction(async tx => {
@@ -513,9 +310,24 @@ export async function processTaskRun(options: ProcessTaskRunOptions): Promise<bo
           await tx.taskRunUsage.createMany({
             data: [{
               ...usage, occurredAt: new Date(usage.occurredAt),
-              runId: job.id, accountId: account.id,
+              providerCostMicros: null, runId: job.id, accountId: account.id,
             }],
             skipDuplicates: true,
+          });
+        });
+        if (!usage.providerCallId) throw new Error('SDK_OPENROUTER_GENERATION_ID_MISSING');
+        const providerUsage = await openRouterGenerationCostMicros(
+          usage.providerCallId, openRouterApiKey, signal, options.fetcher,
+        );
+        await prisma.$transaction(async tx => {
+          const owned = await tx.taskRun.updateMany({
+            where: fence(job),
+            data: { sessionId: job.sessionId },
+          });
+          if (owned.count !== 1) throw new Error('Lease lost while finalizing provider usage.');
+          await tx.taskRunUsage.updateMany({
+            where: { eventId: usage.eventId, runId: job.id },
+            data: { model: providerUsage.model, providerCostMicros: providerUsage.costMicros },
           });
         });
       } } : {}),

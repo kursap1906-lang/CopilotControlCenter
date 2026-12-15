@@ -1204,8 +1204,13 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
       prisma.tokenWallet.findUnique({ where: { userId } }), getAvailabilityOverrides(),
     ]);
     const catalog = customBotCatalog(elements);
+    const officialSkillIds = new Set(official.skills.map(skill => skill.id));
+    const skills = [
+      ...official.skills,
+      ...catalog.skills.filter(skill => !officialSkillIds.has(skill.id)),
+    ];
     return {
-      ...official, ...catalog,
+      ...official, roles: catalog.roles, skills,
       availabilityOverrides,
       customElements: elements.map(({ id, kind, name, category, documentCount }) => ({
         id, kind, name, category, documentCount,
@@ -1213,7 +1218,7 @@ export function registerWorkspaceRoutes(app: FastifyInstance, options: {
       canCreate: wallet?.plan === 'pro' || wallet?.plan === 'business',
       limits: customBotLimits,
       knowledgeBase: {
-        ...official.knowledgeBase, roleGuideCount: catalog.roles.length, skillGuideCount: catalog.skills.length,
+        ...official.knowledgeBase, roleGuideCount: catalog.roles.length, skillGuideCount: skills.length,
       },
     };
   });
